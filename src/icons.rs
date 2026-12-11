@@ -20,19 +20,54 @@ pub fn initials(title: &str) -> String {
     }
 }
 
-/// Draws a circular Material 3 tonal avatar with centered initials.
-pub fn draw_avatar(ui: &mut egui::Ui, size: f32, title: &str, seed: u64, scheme: &M3Scheme) {
+/// Crops an arbitrary image into an anti-aliased circular RGBA buffer (size x size).
+pub fn circular_avatar_rgba(img: &image::DynamicImage, size: u32) -> (usize, usize, Vec<u8>) {
+    let sq = img.resize_to_fill(size, size, image::imageops::FilterType::Triangle);
+    let mut rgba = sq.to_rgba8();
+    let c = (size as f32 - 1.0) * 0.5;
+    let r = size as f32 * 0.5;
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 - c;
+            let dy = y as f32 - c;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let alpha = (r - dist).clamp(0.0, 1.0);
+            let px = rgba.get_pixel_mut(x, y);
+            px[3] = ((px[3] as f32) * alpha).round() as u8;
+        }
+    }
+    (size as usize, size as usize, rgba.into_raw())
+}
+
+/// Draws a circular Material 3 avatar: real profile photo texture if loaded, otherwise tonal initials.
+pub fn draw_avatar(
+    ui: &mut egui::Ui,
+    size: f32,
+    title: &str,
+    seed: u64,
+    scheme: &M3Scheme,
+    texture: Option<&egui::TextureHandle>,
+) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let (bg, fg) = scheme.avatar_colors(seed);
-    let painter = ui.painter();
-    painter.circle_filled(rect.center(), size * 0.5, bg);
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        initials(title),
-        FontId::proportional(size * 0.38),
-        fg,
-    );
+    if let Some(tex) = texture {
+        ui.painter().image(
+            tex.id(),
+            rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        let (bg, fg) = scheme.avatar_colors(seed);
+        let painter = ui.painter();
+        painter.circle_filled(rect.center(), size * 0.5, bg);
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            initials(title),
+            FontId::proportional(size * 0.38),
+            fg,
+        );
+    }
 }
 
 /// Generic M3 tonal icon button (zero layout shift on hover/press).
@@ -95,7 +130,6 @@ pub fn draw_refresh(p: &egui::Painter, rect: Rect, color: Color32) {
         pts.push(Pos2::new(c.x + r * a.cos(), c.y + r * a.sin()));
     }
     p.add(egui::Shape::line(pts, st));
-    // Arrow head at start
     let tip = Pos2::new(c.x + r * (-0.4_f32).cos(), c.y + r * (-0.4_f32).sin());
     p.line_segment([tip, tip + Vec2::new(-3.5, -2.0)], st);
     p.line_segment([tip, tip + Vec2::new(-0.5, -4.2)], st);
@@ -140,9 +174,33 @@ pub fn draw_close(p: &egui::Painter, rect: Rect, color: Color32) {
 
 pub fn draw_clip(p: &egui::Painter, rect: Rect, color: Color32) {
     let c = rect.center();
-    let st = Stroke::new(1.6, color);
-    p.line_segment([c + Vec2::new(-3.0, 4.0), c + Vec2::new(3.0, -4.0)], st);
-    p.circle_stroke(c + Vec2::new(1.5, -2.0), 3.0, st);
+    let st = Stroke::new(1.75, color);
+    p.line_segment([c + Vec2::new(-4.0, 4.5), c + Vec2::new(3.5, -4.5)], st);
+    p.line_segment([c + Vec2::new(-1.5, 6.0), c + Vec2::new(5.5, -2.5)], st);
+    p.circle_stroke(c + Vec2::new(2.0, -3.5), 3.0, st);
+}
+
+pub fn draw_info(p: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.30;
+    let st = Stroke::new(1.75, color);
+    p.circle_stroke(c, r, st);
+    p.circle_filled(c + Vec2::new(0.0, -r * 0.42), 1.3, color);
+    p.line_segment([c + Vec2::new(0.0, -r * 0.08), c + Vec2::new(0.0, r * 0.48)], st);
+}
+
+pub fn draw_play(p: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) * 0.25;
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(c.x - s * 0.7, c.y - s),
+            Pos2::new(c.x + s * 1.1, c.y),
+            Pos2::new(c.x - s * 0.7, c.y + s),
+        ],
+        color,
+        Stroke::NONE,
+    ));
 }
 
 #[cfg(test)]
