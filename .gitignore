@@ -1,0 +1,8 @@
+/target/
+**/*.rs.bk
+*.session
+session.json
+session.json.tmp
+.env
+config.toml
+*.log

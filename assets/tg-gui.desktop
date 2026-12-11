@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Telegram (Rust)
+Comment=Ultra-lightweight Material You Wayland Telegram client in pure Rust
+Exec=tg-gui
+Icon=telegram
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+StartupWMClass=tg-gui
