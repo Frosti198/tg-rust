@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="55%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#6D28D9"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.0"/>
+    </linearGradient>
+    <linearGradient id="wing" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#DBEAFE"/>
+      <stop offset="100%" stop-color="#BFDBFE"/>
+    </linearGradient>
+  </defs>
+  <!-- Material You Expressive Squircle -->
+  <rect x="24" y="24" width="464" height="464" rx="124" fill="url(#bg)"/>
+  <rect x="24" y="24" width="464" height="232" rx="124" fill="url(#shine)"/>
+  <!-- Paper Plane -->
+  <path d="M388 136 L112 246 C100 251 101 267 113 271 L184 294 L344 186 L216 308 L216 372 C216 384 230 389 238 380 L276 340 L342 384 C352 391 366 385 369 373 L406 154 C409 141 399 131 388 136 Z" fill="#FFFFFF"/>
+  <path d="M184 294 L216 308 L216 372 L276 340 L216 308 Z" fill="url(#wing)"/>
+  <!-- Subtle Material You Accent Dot -->
+  <circle cx="384" cy="384" r="34" fill="#111318" fill-opacity="0.35"/>
+  <circle cx="384" cy="384" r="24" fill="#A8C7FA"/>
+</svg>
