@@ -72,6 +72,7 @@ pub struct TgGuiApp {
     reached_top: HashSet<PeerId>,
     scrolled_up: bool,
     hovered_msg_id: Option<i32>,
+    hover_bar_rect: Option<egui::Rect>,
 
     // Right Profile / Chat Info drawer
     show_info: bool,
@@ -149,6 +150,7 @@ impl TgGuiApp {
             reached_top: HashSet::new(),
             scrolled_up: false,
             hovered_msg_id: None,
+            hover_bar_rect: None,
             show_info: false,
             peer_info: HashMap::new(),
             show_chat_search: false,
@@ -1766,6 +1768,7 @@ impl eframe::App for TgGuiApp {
                             self.show_chat_search = false;
                             self.chat_search_results = None;
                             self.hovered_msg_id = None;
+                            self.hover_bar_rect = None;
                             self.scrolled_up = false;
                             self.scroll_to_bottom = true;
                             if !self.messages.contains_key(&peer_id) {
@@ -2022,6 +2025,19 @@ impl eframe::App for TgGuiApp {
                 let mut action_pin = None;
                 let mut sender_avatars_to_fetch: Vec<PeerId> = Vec::new();
                 let mut hovered_target: Option<(egui::Rect, ChatMessage)> = None;
+                let mut locked_hover_target: Option<(egui::Rect, ChatMessage)> = None;
+                let modal_open = self.show_theme_sheet
+                    || self.forward_modal.is_some()
+                    || self.lightbox_msg_id.is_some();
+                let pointer_pos = if modal_open {
+                    None
+                } else {
+                    ctx.pointer_hover_pos()
+                };
+                let pointer_on_bar = pointer_pos.is_some_and(|p| {
+                    self.hover_bar_rect
+                        .is_some_and(|r| r.expand(10.0).contains(p))
+                });
                 let mut trigger_load_older = false;
                 let mut scroll_area_rect = egui::Rect::NOTHING;
 
@@ -2563,17 +2579,21 @@ impl eframe::App for TgGuiApp {
                                         }
                                     }
 
-                                    // Track AT MOST ONE hovered message (exact bubble rect + small bridge to floating bar)
-                                    let hover_rect = bubble_rect.expand2(Vec2::new(6.0, 2.0));
-                                    if ui.rect_contains_pointer(hover_rect) {
-                                        hovered_target = Some((bubble_rect, m.clone()));
-                                    } else if self.hovered_msg_id == Some(m.id) {
-                                        // Keep alive while pointer is over the floating pill above the bubble
-                                        let bar_zone = egui::Rect::from_min_max(
-                                            egui::Pos2::new(bubble_rect.left() - 4.0, bubble_rect.top() - 34.0),
-                                            egui::Pos2::new(bubble_rect.right() + 180.0, bubble_rect.top() + 4.0),
-                                        );
-                                        if ui.rect_contains_pointer(bar_zone) {
+                                    // Layer-independent hover tracking so Order::Foreground bar never vanishes under cursor
+                                    if let Some(ptr) = pointer_pos {
+                                        let in_bubble = bubble_rect
+                                            .expand2(Vec2::new(8.0, 2.0))
+                                            .contains(ptr);
+                                        if self.hovered_msg_id == Some(m.id) {
+                                            let in_bar_or_bridge = self.hover_bar_rect.is_some_and(|br| {
+                                                let bridge = bubble_rect.union(br).expand(10.0);
+                                                br.expand(10.0).contains(ptr) || bridge.contains(ptr)
+                                            });
+                                            if in_bar_or_bridge || in_bubble {
+                                                locked_hover_target = Some((bubble_rect, m.clone()));
+                                            }
+                                        }
+                                        if !pointer_on_bar && in_bubble {
                                             hovered_target = Some((bubble_rect, m.clone()));
                                         }
                                     }
@@ -2620,24 +2640,47 @@ impl eframe::App for TgGuiApp {
                     });
                 }
 
-                // Floating non-shifting hover action bar for AT MOST ONE message (0px layout jump, vector icons!)
-                if let Some((rect, m)) = hovered_target {
+                // Floating non-shifting hover action bar for AT MOST ONE message (layer-safe, side-anchored!)
+                let active_hover = locked_hover_target.or(hovered_target);
+                if let Some((rect, m)) = active_hover {
                     self.hovered_msg_id = Some(m.id);
-                    let bar_pos = egui::Pos2::new(
-                        if m.outgoing {
-                            (rect.right() - 250.0).max(scroll_area_rect.left())
+                    let est_w = self
+                        .hover_bar_rect
+                        .map(|r| r.width())
+                        .unwrap_or(if m.outgoing { 286.0 } else { 256.0 });
+                    let clamp_y = |y: f32| {
+                        let max_y = (scroll_area_rect.bottom() - 34.0)
+                            .max(scroll_area_rect.top() + 2.0);
+                        y.clamp(scroll_area_rect.top() + 2.0, max_y)
+                    };
+                    let bar_pos = if !m.outgoing
+                        && rect.right() + 6.0 + est_w <= scroll_area_rect.right()
+                    {
+                        // Incoming: right beside the bubble
+                        egui::Pos2::new(rect.right() + 6.0, clamp_y(rect.top()))
+                    } else if m.outgoing
+                        && rect.left() - 6.0 - est_w >= scroll_area_rect.left()
+                    {
+                        // Outgoing: left beside the bubble
+                        egui::Pos2::new(rect.left() - 6.0 - est_w, clamp_y(rect.top()))
+                    } else {
+                        // Wide bubble fallback: neatly aligned at top edge inside viewport
+                        let x = if m.outgoing {
+                            (rect.right() - est_w).max(scroll_area_rect.left() + 4.0)
                         } else {
                             rect.left()
-                        },
-                        (rect.top() - 30.0).max(scroll_area_rect.top() + 2.0),
-                    );
-                    egui::Area::new(egui::Id::unique("msg_hover_overlay"))
+                                .min((scroll_area_rect.right() - est_w - 4.0).max(scroll_area_rect.left() + 4.0))
+                        };
+                        egui::Pos2::new(x, clamp_y(rect.top() - 30.0))
+                    };
+                    let area_resp = egui::Area::new(egui::Id::unique("msg_hover_overlay"))
                         .order(egui::Order::Foreground)
                         .fixed_pos(bar_pos)
                         .show(&ctx, |ui| {
                             egui::Frame::new()
                                 .fill(scheme.surface_container_high)
-                                .corner_radius(CornerRadius::same(14))
+                                .stroke(Stroke::new(1.0, scheme.outline_variant))
+                                .corner_radius(CornerRadius::same(16))
                                 .shadow(floating_shadow(scheme.dark))
                                 .inner_margin(Margin::symmetric(6, 3))
                                 .show(ui, |ui| {
@@ -2647,11 +2690,11 @@ impl eframe::App for TgGuiApp {
                                             ui.add(
                                                 egui::Button::new(
                                                     RichText::new(lbl)
-                                                        .size(11.0)
+                                                        .size(11.5)
                                                         .color(scheme.on_surface),
                                                 )
                                                 .fill(Color32::TRANSPARENT)
-                                                .corner_radius(CornerRadius::same(8)),
+                                                .corner_radius(CornerRadius::same(10)),
                                             )
                                         };
                                         if pill(ui, "Reply").clicked() {
@@ -2664,11 +2707,11 @@ impl eframe::App for TgGuiApp {
                                         }
                                         if icons::icon_button(
                                             ui,
-                                            22.0,
-                                            11,
+                                            24.0,
+                                            12,
                                             "Like",
                                             Color32::TRANSPARENT,
-                                            scheme.surface_container_highest,
+                                            state_layer(scheme.surface_container_high, scheme.on_surface, 0.10),
                                             scheme.primary,
                                             icons::draw_thumb_up,
                                         )
@@ -2679,11 +2722,11 @@ impl eframe::App for TgGuiApp {
                                         }
                                         if icons::icon_button(
                                             ui,
-                                            22.0,
-                                            11,
+                                            24.0,
+                                            12,
                                             "Love",
                                             Color32::TRANSPARENT,
-                                            scheme.surface_container_highest,
+                                            state_layer(scheme.surface_container_high, scheme.on_surface, 0.10),
                                             scheme.error,
                                             icons::draw_heart,
                                         )
@@ -2694,11 +2737,11 @@ impl eframe::App for TgGuiApp {
                                         }
                                         if icons::icon_button(
                                             ui,
-                                            22.0,
-                                            11,
+                                            24.0,
+                                            12,
                                             "Fire",
                                             Color32::TRANSPARENT,
-                                            scheme.surface_container_highest,
+                                            state_layer(scheme.surface_container_high, scheme.on_surface, 0.10),
                                             scheme.tertiary,
                                             icons::draw_star,
                                         )
@@ -2720,11 +2763,11 @@ impl eframe::App for TgGuiApp {
                                             .add(
                                                 egui::Button::new(
                                                     RichText::new("Del")
-                                                        .size(11.0)
+                                                        .size(11.5)
                                                         .color(scheme.error),
                                                 )
                                                 .fill(Color32::TRANSPARENT)
-                                                .corner_radius(CornerRadius::same(8)),
+                                                .corner_radius(CornerRadius::same(10)),
                                             )
                                             .clicked()
                                         {
@@ -2733,8 +2776,10 @@ impl eframe::App for TgGuiApp {
                                     });
                                 });
                         });
+                    self.hover_bar_rect = Some(area_resp.response.rect);
                 } else {
                     self.hovered_msg_id = None;
+                    self.hover_bar_rect = None;
                 }
 
                 // Floating Scroll-to-Bottom FAB (M3 Expressive tertiary_container + ambient shadow)
