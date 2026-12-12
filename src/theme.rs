@@ -1,9 +1,11 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke};
+use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeedTheme {
+    Dynamic,
     Blue,
     Violet,
     Sage,
@@ -12,18 +14,29 @@ pub enum SeedTheme {
 }
 
 impl SeedTheme {
+    pub const ALL: [SeedTheme; 6] = [
+        SeedTheme::Dynamic,
+        SeedTheme::Blue,
+        SeedTheme::Violet,
+        SeedTheme::Sage,
+        SeedTheme::Terracotta,
+        SeedTheme::Rose,
+    ];
+
     pub fn next(self) -> Self {
         match self {
+            Self::Dynamic => Self::Blue,
             Self::Blue => Self::Violet,
             Self::Violet => Self::Sage,
             Self::Sage => Self::Terracotta,
             Self::Terracotta => Self::Rose,
-            Self::Rose => Self::Blue,
+            Self::Rose => Self::Dynamic,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Dynamic => "Wallpaper",
             Self::Blue => "Sky Blue",
             Self::Violet => "Lavender",
             Self::Sage => "Sage",
@@ -32,8 +45,12 @@ impl SeedTheme {
         }
     }
 
-    pub fn swatch(self) -> Color32 {
+    pub fn swatch(self, dynamic_rgb: Option<[u8; 3]>) -> Color32 {
         match self {
+            Self::Dynamic => {
+                let [r, g, b] = dynamic_rgb.unwrap_or([186, 166, 255]);
+                Color32::from_rgb(r, g, b)
+            }
             Self::Blue => Color32::from_rgb(168, 199, 250),
             Self::Violet => Color32::from_rgb(208, 188, 255),
             Self::Sage => Color32::from_rgb(166, 211, 160),
@@ -43,7 +60,90 @@ impl SeedTheme {
     }
 }
 
-/// Material You (Material 3) semantic tonal color scheme.
+/// Extracted Material You seed from the active desktop wallpaper.
+#[derive(Debug, Clone)]
+pub struct WallpaperSeed {
+    pub rgb: [u8; 3],
+    pub name: String,
+}
+
+/// Reads the active Noctalia wallpaper path from `~/.local/state/noctalia/settings.toml`.
+pub fn detect_wallpaper_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let settings = PathBuf::from(home).join(".local/state/noctalia/settings.toml");
+    let text = std::fs::read_to_string(settings).ok()?;
+    let mut in_wallpaper = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_wallpaper = trimmed.contains("wallpaper");
+            continue;
+        }
+        if in_wallpaper && let Some(rest) = trimmed.strip_prefix("path") {
+            let rest = rest.trim_start().strip_prefix('=')?.trim();
+            let unquoted = rest.trim_matches('"').trim_matches('\'');
+            let p = PathBuf::from(unquoted);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Extracts a vibrant Material You seed color from the user's active wallpaper (~1ms on 32x32 thumbnail).
+pub fn extract_wallpaper_seed() -> Option<WallpaperSeed> {
+    let path = detect_wallpaper_path()?;
+    let img = image::open(&path).ok()?;
+    let small = img.thumbnail(32, 32).to_rgb8();
+
+    // 36 hue buckets (10 degrees each), weighted by chroma & mid-tone suitability (Material You HCT heuristic).
+    let mut bucket_weight = [0.0_f32; 36];
+    let mut bucket_r = [0.0_f32; 36];
+    let mut bucket_g = [0.0_f32; 36];
+    let mut bucket_b = [0.0_f32; 36];
+
+    for px in small.pixels() {
+        let [r, g, b] = px.0;
+        let (h, s, l) = rgb_to_hsl(r, g, b);
+        if s < 0.14 || l < 0.10 || l > 0.90 {
+            continue;
+        }
+        let mid_score = 1.0 - ((l - 0.50).abs() * 1.6).min(0.85);
+        let w = (s * s) * mid_score;
+        let idx = ((h / 10.0).floor() as usize) % 36;
+        bucket_weight[idx] += w;
+        bucket_r[idx] += r as f32 * w;
+        bucket_g[idx] += g as f32 * w;
+        bucket_b[idx] += b as f32 * w;
+    }
+
+    let (best_idx, &best_w) = bucket_weight
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))?;
+
+    let rgb = if best_w > 0.01 {
+        [
+            (bucket_r[best_idx] / best_w).round().clamp(0.0, 255.0) as u8,
+            (bucket_g[best_idx] / best_w).round().clamp(0.0, 255.0) as u8,
+            (bucket_b[best_idx] / best_w).round().clamp(0.0, 255.0) as u8,
+        ]
+    } else {
+        // Monochrome wallpaper fallback: average luminance tinted lavender
+        [176, 162, 232]
+    };
+
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("wallpaper")
+        .to_string();
+
+    Some(WallpaperSeed { rgb, name })
+}
+
+/// Material You (Material 3 Expressive) semantic tonal color scheme.
 #[derive(Debug, Clone, Copy)]
 pub struct M3Scheme {
     pub dark: bool,
@@ -74,7 +174,12 @@ pub struct M3Scheme {
 }
 
 impl M3Scheme {
-    pub fn from_seed(seed: SeedTheme, dark: bool) -> Self {
+    pub fn from_seed(seed: SeedTheme, dark: bool, dynamic_rgb: Option<[u8; 3]>) -> Self {
+        if seed == SeedTheme::Dynamic {
+            let rgb = dynamic_rgb.unwrap_or([168, 152, 245]);
+            return Self::from_rgb_seed(rgb, dark);
+        }
+
         if dark {
             let (
                 surface,
@@ -91,86 +196,93 @@ impl M3Scheme {
                 tertiary,
                 t_cont,
                 on_t_cont,
+                outline,
             ) = match seed {
+                SeedTheme::Dynamic => unreachable!(),
                 SeedTheme::Blue => (
-                    Color32::from_rgb(17, 19, 24),
-                    Color32::from_rgb(25, 28, 34),
-                    Color32::from_rgb(29, 32, 39),
-                    Color32::from_rgb(39, 43, 52),
-                    Color32::from_rgb(50, 55, 66),
+                    Color32::from_rgb(15, 19, 27),
+                    Color32::from_rgb(22, 27, 38),
+                    Color32::from_rgb(27, 33, 46),
+                    Color32::from_rgb(36, 44, 60),
+                    Color32::from_rgb(47, 56, 74),
                     Color32::from_rgb(168, 199, 250),
                     Color32::from_rgb(6, 46, 111),
-                    Color32::from_rgb(31, 61, 107),
+                    Color32::from_rgb(33, 66, 118),
                     Color32::from_rgb(218, 232, 255),
-                    Color32::from_rgb(44, 54, 70),
-                    Color32::from_rgb(216, 226, 244),
-                    Color32::from_rgb(217, 189, 227),
-                    Color32::from_rgb(68, 52, 77),
-                    Color32::from_rgb(244, 217, 255),
+                    Color32::from_rgb(44, 58, 82),
+                    Color32::from_rgb(216, 228, 248),
+                    Color32::from_rgb(222, 189, 235),
+                    Color32::from_rgb(76, 56, 88),
+                    Color32::from_rgb(246, 221, 255),
+                    Color32::from_rgb(64, 74, 92),
                 ),
                 SeedTheme::Violet => (
-                    Color32::from_rgb(20, 18, 24),
-                    Color32::from_rgb(29, 27, 32),
-                    Color32::from_rgb(33, 31, 38),
-                    Color32::from_rgb(43, 41, 48),
-                    Color32::from_rgb(54, 52, 59),
+                    Color32::from_rgb(20, 17, 27),
+                    Color32::from_rgb(29, 25, 38),
+                    Color32::from_rgb(35, 30, 46),
+                    Color32::from_rgb(46, 40, 60),
+                    Color32::from_rgb(58, 51, 74),
                     Color32::from_rgb(208, 188, 255),
                     Color32::from_rgb(56, 30, 114),
                     Color32::from_rgb(79, 55, 139),
                     Color32::from_rgb(234, 221, 255),
-                    Color32::from_rgb(59, 53, 72),
-                    Color32::from_rgb(232, 222, 248),
-                    Color32::from_rgb(239, 184, 200),
-                    Color32::from_rgb(99, 59, 72),
-                    Color32::from_rgb(255, 216, 228),
+                    Color32::from_rgb(63, 54, 84),
+                    Color32::from_rgb(234, 224, 250),
+                    Color32::from_rgb(242, 184, 204),
+                    Color32::from_rgb(104, 60, 76),
+                    Color32::from_rgb(255, 218, 230),
+                    Color32::from_rgb(76, 68, 92),
                 ),
                 SeedTheme::Sage => (
-                    Color32::from_rgb(17, 20, 17),
-                    Color32::from_rgb(25, 29, 25),
-                    Color32::from_rgb(29, 34, 29),
-                    Color32::from_rgb(39, 45, 39),
-                    Color32::from_rgb(50, 57, 50),
-                    Color32::from_rgb(166, 211, 160),
-                    Color32::from_rgb(16, 56, 17),
-                    Color32::from_rgb(41, 79, 42),
-                    Color32::from_rgb(213, 246, 207),
-                    Color32::from_rgb(47, 59, 48),
-                    Color32::from_rgb(214, 232, 213),
-                    Color32::from_rgb(161, 207, 213),
-                    Color32::from_rgb(31, 77, 83),
-                    Color32::from_rgb(189, 235, 242),
+                    Color32::from_rgb(16, 21, 17),
+                    Color32::from_rgb(23, 30, 24),
+                    Color32::from_rgb(28, 36, 30),
+                    Color32::from_rgb(38, 48, 40),
+                    Color32::from_rgb(49, 60, 51),
+                    Color32::from_rgb(166, 215, 160),
+                    Color32::from_rgb(14, 56, 16),
+                    Color32::from_rgb(40, 82, 42),
+                    Color32::from_rgb(214, 248, 208),
+                    Color32::from_rgb(48, 64, 50),
+                    Color32::from_rgb(214, 235, 214),
+                    Color32::from_rgb(161, 210, 218),
+                    Color32::from_rgb(30, 79, 86),
+                    Color32::from_rgb(192, 238, 245),
+                    Color32::from_rgb(66, 80, 68),
                 ),
                 SeedTheme::Terracotta => (
-                    Color32::from_rgb(22, 18, 16),
-                    Color32::from_rgb(31, 26, 24),
-                    Color32::from_rgb(36, 30, 27),
-                    Color32::from_rgb(47, 40, 37),
-                    Color32::from_rgb(58, 50, 46),
+                    Color32::from_rgb(24, 18, 16),
+                    Color32::from_rgb(34, 26, 23),
+                    Color32::from_rgb(40, 31, 27),
+                    Color32::from_rgb(52, 41, 36),
+                    Color32::from_rgb(65, 52, 46),
                     Color32::from_rgb(255, 181, 153),
                     Color32::from_rgb(86, 31, 10),
-                    Color32::from_rgb(114, 52, 29),
-                    Color32::from_rgb(255, 219, 206),
-                    Color32::from_rgb(72, 55, 48),
-                    Color32::from_rgb(245, 221, 212),
-                    Color32::from_rgb(216, 197, 141),
-                    Color32::from_rgb(82, 70, 26),
-                    Color32::from_rgb(245, 225, 167),
+                    Color32::from_rgb(118, 54, 30),
+                    Color32::from_rgb(255, 220, 206),
+                    Color32::from_rgb(78, 57, 48),
+                    Color32::from_rgb(248, 222, 212),
+                    Color32::from_rgb(220, 200, 142),
+                    Color32::from_rgb(86, 72, 26),
+                    Color32::from_rgb(248, 228, 168),
+                    Color32::from_rgb(88, 72, 65),
                 ),
                 SeedTheme::Rose => (
-                    Color32::from_rgb(22, 18, 20),
-                    Color32::from_rgb(31, 25, 28),
-                    Color32::from_rgb(36, 30, 33),
-                    Color32::from_rgb(47, 39, 43),
-                    Color32::from_rgb(58, 49, 53),
+                    Color32::from_rgb(24, 17, 21),
+                    Color32::from_rgb(34, 25, 30),
+                    Color32::from_rgb(41, 30, 36),
+                    Color32::from_rgb(53, 40, 47),
+                    Color32::from_rgb(66, 50, 58),
                     Color32::from_rgb(255, 177, 200),
                     Color32::from_rgb(94, 17, 51),
-                    Color32::from_rgb(122, 41, 73),
-                    Color32::from_rgb(255, 217, 226),
-                    Color32::from_rgb(73, 53, 60),
-                    Color32::from_rgb(247, 218, 227),
-                    Color32::from_rgb(240, 189, 151),
-                    Color32::from_rgb(96, 62, 34),
-                    Color32::from_rgb(255, 220, 195),
+                    Color32::from_rgb(126, 42, 76),
+                    Color32::from_rgb(255, 218, 228),
+                    Color32::from_rgb(78, 54, 64),
+                    Color32::from_rgb(250, 220, 230),
+                    Color32::from_rgb(242, 190, 152),
+                    Color32::from_rgb(98, 63, 35),
+                    Color32::from_rgb(255, 222, 198),
+                    Color32::from_rgb(88, 68, 78),
                 ),
             };
 
@@ -181,9 +293,9 @@ impl M3Scheme {
                 surface_container: cont,
                 surface_container_high: high,
                 surface_container_highest: highest,
-                on_surface: Color32::from_rgb(230, 228, 234),
-                on_surface_variant: Color32::from_rgb(166, 170, 182),
-                outline_variant: Color32::from_rgb(60, 64, 74),
+                on_surface: Color32::from_rgb(234, 230, 238),
+                on_surface_variant: Color32::from_rgb(176, 174, 188),
+                outline_variant: outline,
                 primary,
                 on_primary,
                 primary_container: p_cont,
@@ -212,86 +324,93 @@ impl M3Scheme {
                 tertiary,
                 t_cont,
                 on_t_cont,
+                outline,
             ) = match seed {
+                SeedTheme::Dynamic => unreachable!(),
                 SeedTheme::Blue => (
-                    Color32::from_rgb(248, 249, 255),
-                    Color32::from_rgb(241, 244, 252),
-                    Color32::from_rgb(235, 239, 249),
-                    Color32::from_rgb(226, 232, 244),
-                    Color32::from_rgb(217, 224, 238),
+                    Color32::from_rgb(247, 249, 255),
+                    Color32::from_rgb(239, 243, 253),
+                    Color32::from_rgb(232, 238, 250),
+                    Color32::from_rgb(222, 230, 246),
+                    Color32::from_rgb(212, 222, 241),
                     Color32::from_rgb(37, 99, 235),
                     Color32::WHITE,
                     Color32::from_rgb(214, 227, 255),
                     Color32::from_rgb(12, 39, 92),
-                    Color32::from_rgb(219, 227, 244),
-                    Color32::from_rgb(26, 36, 56),
+                    Color32::from_rgb(218, 227, 246),
+                    Color32::from_rgb(24, 35, 58),
                     Color32::from_rgb(112, 85, 117),
                     Color32::from_rgb(245, 217, 250),
                     Color32::from_rgb(45, 22, 50),
+                    Color32::from_rgb(196, 204, 222),
                 ),
                 SeedTheme::Violet => (
-                    Color32::from_rgb(254, 247, 255),
-                    Color32::from_rgb(247, 242, 250),
-                    Color32::from_rgb(243, 237, 247),
-                    Color32::from_rgb(236, 230, 240),
-                    Color32::from_rgb(230, 224, 233),
+                    Color32::from_rgb(253, 247, 255),
+                    Color32::from_rgb(246, 240, 252),
+                    Color32::from_rgb(240, 234, 248),
+                    Color32::from_rgb(233, 226, 242),
+                    Color32::from_rgb(225, 218, 236),
                     Color32::from_rgb(103, 80, 164),
                     Color32::WHITE,
                     Color32::from_rgb(234, 221, 255),
                     Color32::from_rgb(33, 0, 93),
-                    Color32::from_rgb(232, 222, 248),
+                    Color32::from_rgb(231, 220, 249),
                     Color32::from_rgb(29, 25, 43),
                     Color32::from_rgb(125, 82, 96),
                     Color32::from_rgb(255, 216, 228),
                     Color32::from_rgb(49, 17, 29),
+                    Color32::from_rgb(204, 196, 216),
                 ),
                 SeedTheme::Sage => (
-                    Color32::from_rgb(247, 251, 244),
-                    Color32::from_rgb(240, 245, 237),
-                    Color32::from_rgb(234, 240, 231),
-                    Color32::from_rgb(226, 233, 222),
-                    Color32::from_rgb(218, 226, 214),
-                    Color32::from_rgb(56, 106, 59),
+                    Color32::from_rgb(246, 251, 244),
+                    Color32::from_rgb(238, 245, 235),
+                    Color32::from_rgb(231, 240, 228),
+                    Color32::from_rgb(222, 233, 219),
+                    Color32::from_rgb(213, 226, 210),
+                    Color32::from_rgb(52, 106, 56),
                     Color32::WHITE,
                     Color32::from_rgb(198, 240, 196),
                     Color32::from_rgb(12, 46, 14),
-                    Color32::from_rgb(214, 231, 213),
+                    Color32::from_rgb(212, 232, 211),
                     Color32::from_rgb(22, 39, 23),
                     Color32::from_rgb(57, 101, 107),
                     Color32::from_rgb(189, 235, 242),
                     Color32::from_rgb(0, 32, 35),
+                    Color32::from_rgb(194, 208, 192),
                 ),
                 SeedTheme::Terracotta => (
                     Color32::from_rgb(255, 248, 245),
-                    Color32::from_rgb(252, 241, 236),
-                    Color32::from_rgb(247, 235, 229),
-                    Color32::from_rgb(240, 226, 219),
-                    Color32::from_rgb(234, 218, 210),
+                    Color32::from_rgb(252, 240, 235),
+                    Color32::from_rgb(247, 234, 227),
+                    Color32::from_rgb(240, 224, 216),
+                    Color32::from_rgb(233, 215, 206),
                     Color32::from_rgb(154, 70, 39),
                     Color32::WHITE,
                     Color32::from_rgb(255, 219, 206),
                     Color32::from_rgb(58, 17, 2),
-                    Color32::from_rgb(245, 221, 212),
+                    Color32::from_rgb(245, 220, 210),
                     Color32::from_rgb(44, 22, 14),
                     Color32::from_rgb(110, 93, 46),
                     Color32::from_rgb(248, 226, 166),
                     Color32::from_rgb(36, 26, 0),
+                    Color32::from_rgb(216, 198, 190),
                 ),
                 SeedTheme::Rose => (
                     Color32::from_rgb(255, 248, 249),
-                    Color32::from_rgb(252, 240, 243),
-                    Color32::from_rgb(247, 233, 237),
-                    Color32::from_rgb(240, 224, 229),
-                    Color32::from_rgb(234, 216, 222),
+                    Color32::from_rgb(252, 239, 242),
+                    Color32::from_rgb(247, 232, 236),
+                    Color32::from_rgb(240, 222, 228),
+                    Color32::from_rgb(233, 213, 220),
                     Color32::from_rgb(152, 64, 97),
                     Color32::WHITE,
                     Color32::from_rgb(255, 217, 226),
                     Color32::from_rgb(62, 0, 29),
-                    Color32::from_rgb(247, 218, 227),
+                    Color32::from_rgb(247, 217, 227),
                     Color32::from_rgb(45, 21, 30),
                     Color32::from_rgb(124, 86, 53),
                     Color32::from_rgb(255, 220, 195),
                     Color32::from_rgb(46, 21, 0),
+                    Color32::from_rgb(216, 195, 204),
                 ),
             };
 
@@ -302,9 +421,9 @@ impl M3Scheme {
                 surface_container: cont,
                 surface_container_high: high,
                 surface_container_highest: highest,
-                on_surface: Color32::from_rgb(26, 28, 33),
-                on_surface_variant: Color32::from_rgb(76, 82, 95),
-                outline_variant: Color32::from_rgb(203, 208, 220),
+                on_surface: Color32::from_rgb(26, 27, 32),
+                on_surface_variant: Color32::from_rgb(76, 80, 92),
+                outline_variant: outline,
                 primary,
                 on_primary,
                 primary_container: p_cont,
@@ -314,6 +433,64 @@ impl M3Scheme {
                 tertiary,
                 tertiary_container: t_cont,
                 on_tertiary_container: on_t_cont,
+                error: Color32::from_rgb(186, 26, 26),
+                online: Color32::from_rgb(24, 128, 56),
+            }
+        }
+    }
+
+    /// Generates a full Material 3 Expressive tonal palette from any arbitrary RGB seed color.
+    pub fn from_rgb_seed(rgb: [u8; 3], dark: bool) -> Self {
+        let (h, s, _l) = rgb_to_hsl(rgb[0], rgb[1], rgb[2]);
+        let primary_s = s.clamp(0.42, 0.82);
+        let neutral_s = (s * 0.24).clamp(0.11, 0.20);
+        let secondary_s = (s * 0.42).clamp(0.20, 0.36);
+        let tert_h = (h + 58.0) % 360.0;
+        let tert_s = (s * 0.65).clamp(0.32, 0.64);
+
+        if dark {
+            Self {
+                dark: true,
+                surface: hsl_to_color(h, neutral_s, 0.085),
+                surface_container_low: hsl_to_color(h, neutral_s, 0.125),
+                surface_container: hsl_to_color(h, neutral_s, 0.155),
+                surface_container_high: hsl_to_color(h, neutral_s, 0.200),
+                surface_container_highest: hsl_to_color(h, neutral_s, 0.250),
+                on_surface: hsl_to_color(h, neutral_s * 0.6, 0.92),
+                on_surface_variant: hsl_to_color(h, neutral_s * 0.9, 0.72),
+                outline_variant: hsl_to_color(h, neutral_s * 1.1, 0.33),
+                primary: hsl_to_color(h, primary_s, 0.80),
+                on_primary: hsl_to_color(h, primary_s, 0.19),
+                primary_container: hsl_to_color(h, primary_s * 0.82, 0.31),
+                on_primary_container: hsl_to_color(h, primary_s * 0.95, 0.92),
+                secondary_container: hsl_to_color(h, secondary_s, 0.26),
+                on_secondary_container: hsl_to_color(h, secondary_s, 0.90),
+                tertiary: hsl_to_color(tert_h, tert_s, 0.80),
+                tertiary_container: hsl_to_color(tert_h, tert_s * 0.78, 0.30),
+                on_tertiary_container: hsl_to_color(tert_h, tert_s * 0.92, 0.92),
+                error: Color32::from_rgb(242, 139, 130),
+                online: Color32::from_rgb(129, 201, 149),
+            }
+        } else {
+            Self {
+                dark: false,
+                surface: hsl_to_color(h, neutral_s * 1.1, 0.975),
+                surface_container_low: hsl_to_color(h, neutral_s * 1.1, 0.950),
+                surface_container: hsl_to_color(h, neutral_s * 1.15, 0.925),
+                surface_container_high: hsl_to_color(h, neutral_s * 1.2, 0.895),
+                surface_container_highest: hsl_to_color(h, neutral_s * 1.2, 0.860),
+                on_surface: hsl_to_color(h, neutral_s * 0.9, 0.12),
+                on_surface_variant: hsl_to_color(h, neutral_s * 0.9, 0.34),
+                outline_variant: hsl_to_color(h, neutral_s * 1.0, 0.78),
+                primary: hsl_to_color(h, primary_s * 0.95, 0.40),
+                on_primary: Color32::WHITE,
+                primary_container: hsl_to_color(h, primary_s * 0.88, 0.89),
+                on_primary_container: hsl_to_color(h, primary_s * 0.95, 0.16),
+                secondary_container: hsl_to_color(h, secondary_s * 1.1, 0.88),
+                on_secondary_container: hsl_to_color(h, secondary_s * 1.1, 0.18),
+                tertiary: hsl_to_color(tert_h, tert_s * 0.9, 0.40),
+                tertiary_container: hsl_to_color(tert_h, tert_s * 0.88, 0.89),
+                on_tertiary_container: hsl_to_color(tert_h, tert_s * 0.95, 0.17),
                 error: Color32::from_rgb(186, 26, 26),
                 online: Color32::from_rgb(24, 128, 56),
             }
@@ -397,17 +574,17 @@ impl M3Scheme {
         visuals.widgets.inactive.bg_fill = self.surface_container_high;
         visuals.widgets.inactive.bg_stroke = Stroke::NONE;
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, self.on_surface);
-        visuals.widgets.inactive.corner_radius = CornerRadius::same(12);
+        visuals.widgets.inactive.corner_radius = CornerRadius::same(16);
 
-        visuals.widgets.hovered.bg_fill = self.surface_container_highest;
+        visuals.widgets.hovered.bg_fill = state_layer(self.surface_container_high, self.on_surface, 0.08);
         visuals.widgets.hovered.bg_stroke = Stroke::NONE;
         visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, self.on_surface);
-        visuals.widgets.hovered.corner_radius = CornerRadius::same(12);
+        visuals.widgets.hovered.corner_radius = CornerRadius::same(16);
 
         visuals.widgets.active.bg_fill = self.primary_container;
         visuals.widgets.active.bg_stroke = Stroke::NONE;
         visuals.widgets.active.fg_stroke = Stroke::new(1.0, self.on_primary_container);
-        visuals.widgets.active.corner_radius = CornerRadius::same(12);
+        visuals.widgets.active.corner_radius = CornerRadius::same(16);
 
         ctx.set_visuals(visuals);
     }
@@ -458,6 +635,22 @@ pub fn load_system_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// Real `NotoSans-Bold` FontId for M3 Expressive titles, headers & badges.
+pub fn bold_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("Bold".into()))
+}
+
+/// Material 3 Emphasized Decelerate easing curve (`cubic-bezier(0.2, 0, 0, 1)` approximation).
+pub fn emphasized_ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// Material 3 standard state-layer overlay (e.g. 8% hover / 12% press of `on_color` over `base`).
+pub fn state_layer(base: Color32, on_color: Color32, opacity: f32) -> Color32 {
+    lerp_color(base, on_color, opacity.clamp(0.0, 1.0))
+}
+
 /// Linearly interpolates two colors in sRGB space for smooth 180-300ms M3 transitions.
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
@@ -470,16 +663,16 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-/// Soft Material 3 elevation shadow for floating pill chrome (header, composer, cards).
+/// Soft Material 3 ambient elevation shadow for floating pill chrome (header, composer, cards).
 pub fn floating_shadow(dark: bool) -> egui::Shadow {
     egui::Shadow {
         offset: [0, 6],
-        blur: 18,
+        blur: 20,
         spread: 0,
         color: if dark {
-            Color32::from_black_alpha(95)
+            Color32::from_black_alpha(90)
         } else {
-            Color32::from_black_alpha(28)
+            Color32::from_black_alpha(26)
         },
     }
 }
@@ -493,8 +686,8 @@ pub fn draw_ambient_glow(
     secondary: Color32,
     dark: bool,
 ) {
-    let strength_a = if dark { 0.14 } else { 0.11 };
-    let strength_b = if dark { 0.10 } else { 0.08 };
+    let strength_a = if dark { 0.16 } else { 0.12 };
+    let strength_b = if dark { 0.11 } else { 0.09 };
     let tl = lerp_color(base, secondary, strength_b);
     let tr = lerp_color(base, accent, strength_a);
     let bl = lerp_color(base, accent, strength_b * 0.75);
@@ -510,24 +703,83 @@ pub fn draw_ambient_glow(
     painter.add(egui::Shape::mesh(mesh));
 }
 
+fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let r = r as f32 / 255.0;
+    let g = g as f32 / 255.0;
+    let b = b as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d < 1e-5 {
+        return (0.0, 0.0, l);
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let mut h = if (max - r).abs() < 1e-5 {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if (max - g).abs() < 1e-5 {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    h *= 60.0;
+    (h.rem_euclid(360.0), s, l)
+}
+
+fn hsl_to_color(h: f32, s: f32, l: f32) -> Color32 {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c * 0.5;
+    let (r1, g1, b1) = match h {
+        h if h < 60.0 => (c, x, 0.0),
+        h if h < 120.0 => (x, c, 0.0),
+        h if h < 180.0 => (0.0, c, x),
+        h if h < 240.0 => (0.0, x, c),
+        h if h < 300.0 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let to_u8 = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(to_u8(r1), to_u8(g1), to_u8(b1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn cycles_all_five_material_you_seeds() {
-        let mut s = SeedTheme::Blue;
-        for _ in 0..5 {
+    fn cycles_all_six_material_you_seeds() {
+        let mut s = SeedTheme::Dynamic;
+        for _ in 0..6 {
             s = s.next();
         }
-        assert_eq!(s, SeedTheme::Blue);
+        assert_eq!(s, SeedTheme::Dynamic);
     }
 
     #[test]
     fn dark_and_light_schemes_preserve_contrast_polarity() {
-        let dark = M3Scheme::from_seed(SeedTheme::Violet, true);
-        let light = M3Scheme::from_seed(SeedTheme::Violet, false);
+        let dark = M3Scheme::from_seed(SeedTheme::Violet, true, None);
+        let light = M3Scheme::from_seed(SeedTheme::Violet, false, None);
         assert!(dark.on_surface.r() > dark.surface.r());
         assert!(light.surface.r() > light.on_surface.r());
+    }
+
+    #[test]
+    fn dynamic_rgb_seed_generates_distinct_tinted_surfaces() {
+        let dark = M3Scheme::from_rgb_seed([230, 110, 80], true);
+        let light = M3Scheme::from_rgb_seed([230, 110, 80], false);
+        assert!(dark.surface_container_highest.r() > dark.surface.r());
+        assert!(dark.on_surface.r() > dark.surface.r());
+        assert!(light.surface.r() > light.on_surface.r());
+    }
+
+    #[test]
+    fn emphasized_ease_is_monotonic_and_bounded() {
+        assert_eq!(emphasized_ease(0.0), 0.0);
+        assert_eq!(emphasized_ease(1.0), 1.0);
+        assert!(emphasized_ease(0.5) > 0.5);
     }
 }

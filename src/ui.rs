@@ -12,7 +12,8 @@ use crate::tg::{
     ChatKind, ChatMessage, DialogItem, MediaKind, PeerProfileInfo, ReactionItem, TgCmd, TgEvent,
 };
 use crate::theme::{
-    M3Scheme, SeedTheme, draw_ambient_glow, floating_shadow, lerp_color, load_system_fonts,
+    M3Scheme, SeedTheme, WallpaperSeed, bold_font, draw_ambient_glow, emphasized_ease,
+    extract_wallpaper_seed, floating_shadow, lerp_color, load_system_fonts, state_layer,
 };
 
 const MAX_CACHED_MESSAGES: usize = 1000;
@@ -48,8 +49,10 @@ pub struct TgGuiApp {
     evt_rx: mpsc::UnboundedReceiver<TgEvent>,
 
     seed: SeedTheme,
+    wallpaper_seed: Option<WallpaperSeed>,
     dark_mode: bool,
     theme_dirty: bool,
+    show_theme_sheet: bool,
     is_demo: bool,
 
     auth_screen: AuthScreen,
@@ -111,17 +114,25 @@ impl TgGuiApp {
         is_demo: bool,
     ) -> Self {
         load_system_fonts(&cc.egui_ctx);
-        let seed = SeedTheme::Blue;
+        let wallpaper_seed = extract_wallpaper_seed();
+        let seed = if wallpaper_seed.is_some() {
+            SeedTheme::Dynamic
+        } else {
+            SeedTheme::Violet
+        };
         let dark_mode = true;
-        M3Scheme::from_seed(seed, dark_mode).apply_to_egui(&cc.egui_ctx);
+        let dyn_rgb = wallpaper_seed.as_ref().map(|w| w.rgb);
+        M3Scheme::from_seed(seed, dark_mode, dyn_rgb).apply_to_egui(&cc.egui_ctx);
         let (file_pick_tx, file_pick_rx) = std::sync::mpsc::channel();
 
         Self {
             cmd_tx,
             evt_rx,
             seed,
+            wallpaper_seed,
             dark_mode,
             theme_dirty: false,
+            show_theme_sheet: false,
             is_demo,
             auth_screen: AuthScreen::Connecting,
             auth_input: String::new(),
@@ -682,19 +693,24 @@ impl TgGuiApp {
                             .id_salt("info_scroll")
                             .show(ui, |ui| {
                                 ui.vertical_centered(|ui| {
-                                    icons::draw_avatar(
+                                    let online = info
+                                        .as_ref()
+                                        .map(|i| i.is_online)
+                                        .unwrap_or(dialog.is_online);
+                                    icons::draw_avatar_with_status(
                                         ui,
                                         84.0,
                                         &dialog.title,
                                         seed,
                                         scheme,
                                         avatar.as_ref(),
+                                        online,
+                                        scheme.surface_container_low,
                                     );
                                     ui.add_space(10.0);
                                     ui.label(
                                         RichText::new(&dialog.title)
-                                            .size(17.5)
-                                            .strong()
+                                            .font(bold_font(17.5))
                                             .color(scheme.on_surface),
                                     );
                                     let (status_str, is_online) = info
@@ -1027,6 +1043,191 @@ impl TgGuiApp {
             self.lightbox_msg_id = None;
         }
     }
+
+    fn render_theme_sheet(&mut self, ctx: &egui::Context, scheme: &M3Scheme) {
+        if !self.show_theme_sheet {
+            return;
+        }
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let dyn_rgb = self.wallpaper_seed.as_ref().map(|w| w.rgb);
+
+        egui::Area::new(egui::Id::unique("m3_theme_sheet"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::Pos2::ZERO)
+            .show(ctx, |ui| {
+                let screen = ctx.content_rect();
+                if ui.allocate_rect(screen, Sense::click()).clicked() {
+                    close = true;
+                }
+                ui.painter()
+                    .rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(110));
+
+                let card_pos = egui::Pos2::new(86.0, (screen.bottom() - 370.0).max(24.0));
+                let card_rect = egui::Rect::from_min_size(card_pos, Vec2::new(330.0, 344.0));
+
+                ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
+                    egui::Frame::new()
+                        .fill(scheme.surface_container_high)
+                        .corner_radius(CornerRadius::same(28))
+                        .shadow(floating_shadow(scheme.dark))
+                        .inner_margin(Margin::same(20))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Material You")
+                                        .font(bold_font(18.0))
+                                        .color(scheme.on_surface),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if icons::icon_button(
+                                        ui,
+                                        30.0,
+                                        15,
+                                        "Close (Esc)",
+                                        Color32::TRANSPARENT,
+                                        state_layer(scheme.surface_container_high, scheme.on_surface, 0.08),
+                                        scheme.on_surface_variant,
+                                        icons::draw_close,
+                                    )
+                                    .clicked()
+                                    {
+                                        close = true;
+                                    }
+                                });
+                            });
+
+                            let subtitle = if self.seed == SeedTheme::Dynamic {
+                                if let Some(ref ws) = self.wallpaper_seed {
+                                    format!("Dynamic color · {}", truncate(&ws.name, 26))
+                                } else {
+                                    "Dynamic color · Default seed".to_string()
+                                }
+                            } else {
+                                format!("Expressive palette · {}", self.seed.label())
+                            };
+                            ui.label(
+                                RichText::new(subtitle)
+                                    .size(12.0)
+                                    .color(scheme.on_surface_variant),
+                            );
+                            ui.add_space(14.0);
+
+                            // M3 Expressive Segmented Pill Switch: Dark | Light
+                            egui::Frame::new()
+                                .fill(scheme.surface_container)
+                                .corner_radius(CornerRadius::same(22))
+                                .inner_margin(Margin::same(4))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let half_w = (ui.available_width() - 6.0) * 0.5;
+                                        for (is_dark, label) in [(true, "Dark"), (false, "Light")] {
+                                            let active = self.dark_mode == is_dark;
+                                            let fill = if active {
+                                                scheme.secondary_container
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            };
+                                            let fg = if active {
+                                                scheme.on_secondary_container
+                                            } else {
+                                                scheme.on_surface_variant
+                                            };
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(label)
+                                                            .font(bold_font(13.0))
+                                                            .color(fg),
+                                                    )
+                                                    .fill(fill)
+                                                    .corner_radius(CornerRadius::same(18))
+                                                    .min_size(Vec2::new(half_w, 34.0)),
+                                                )
+                                                .clicked()
+                                                && self.dark_mode != is_dark
+                                            {
+                                                self.dark_mode = is_dark;
+                                                self.theme_dirty = true;
+                                            }
+                                        }
+                                    });
+                                });
+
+                            ui.add_space(16.0);
+
+                            // 3x2 Material You Expressive Swatch Grid
+                            for row in SeedTheme::ALL.chunks(3) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    for &cand in row {
+                                        let preview = M3Scheme::from_seed(cand, self.dark_mode, dyn_rgb);
+                                        let active = self.seed == cand;
+                                        let card_w = 88.0;
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            Vec2::new(card_w, 82.0),
+                                            Sense::click(),
+                                        );
+                                        let bg = if active {
+                                            scheme.secondary_container
+                                        } else if resp.hovered() {
+                                            state_layer(scheme.surface_container, scheme.on_surface, 0.08)
+                                        } else {
+                                            scheme.surface_container
+                                        };
+                                        let p = ui.painter();
+                                        p.rect_filled(rect, CornerRadius::same(18), bg);
+                                        if active {
+                                            p.rect_stroke(
+                                                rect,
+                                                CornerRadius::same(18),
+                                                Stroke::new(2.0, scheme.primary),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+
+                                        // Dual-tone Material You circular preview swatch
+                                        let center = egui::Pos2::new(rect.center().x, rect.top() + 31.0);
+                                        let r = 18.0;
+                                        p.circle_filled(center, r, preview.primary_container);
+                                        p.circle_filled(center + Vec2::new(-5.0, -4.0), r * 0.56, preview.primary);
+                                        p.circle_filled(center + Vec2::new(6.0, 5.0), r * 0.44, preview.tertiary);
+                                        if active {
+                                            p.circle_filled(center, 9.0, preview.primary);
+                                            icons::draw_check(
+                                                p,
+                                                egui::Rect::from_center_size(center, Vec2::splat(16.0)),
+                                                preview.on_primary,
+                                            );
+                                        }
+
+                                        p.text(
+                                            egui::Pos2::new(rect.center().x, rect.bottom() - 14.0),
+                                            egui::Align2::CENTER_CENTER,
+                                            cand.label(),
+                                            egui::FontId::proportional(11.5),
+                                            if active {
+                                                scheme.on_secondary_container
+                                            } else {
+                                                scheme.on_surface_variant
+                                            },
+                                        );
+
+                                        if resp.clicked() {
+                                            self.seed = cand;
+                                            self.theme_dirty = true;
+                                        }
+                                    }
+                                });
+                                ui.add_space(10.0);
+                            }
+                        });
+                });
+            });
+
+        if close {
+            self.show_theme_sheet = false;
+        }
+    }
 }
 
 impl eframe::App for TgGuiApp {
@@ -1041,8 +1242,13 @@ impl eframe::App for TgGuiApp {
             self.dark_mode = !self.dark_mode;
             self.theme_dirty = true;
         }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::T)) {
+            self.show_theme_sheet = !self.show_theme_sheet;
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.lightbox_msg_id.is_some() {
+            if self.show_theme_sheet {
+                self.show_theme_sheet = false;
+            } else if self.lightbox_msg_id.is_some() {
                 self.lightbox_msg_id = None;
             } else if self.forward_modal.is_some() {
                 self.forward_modal = None;
@@ -1058,7 +1264,8 @@ impl eframe::App for TgGuiApp {
             }
         }
 
-        let scheme = M3Scheme::from_seed(self.seed, self.dark_mode);
+        let dyn_rgb = self.wallpaper_seed.as_ref().map(|w| w.rgb);
+        let scheme = M3Scheme::from_seed(self.seed, self.dark_mode, dyn_rgb);
         if self.theme_dirty {
             scheme.apply_to_egui(&ctx);
             self.theme_dirty = false;
@@ -1069,18 +1276,17 @@ impl eframe::App for TgGuiApp {
             return;
         }
 
-        // Left Material You Floating Sidebar Card
-        let mut avatars_to_fetch: Vec<(PeerRef, PeerId)> = Vec::new();
-        egui::Panel::left("dialogs_panel")
-            .default_size(324.0)
-            .min_size(260.0)
-            .max_size(430.0)
+        // Material 3 Expressive Left Navigation Rail (74px)
+        let unread_total = self.dialogs.iter().filter(|d| d.unread > 0).count();
+        egui::Panel::left("nav_rail")
+            .exact_size(74.0)
+            .resizable(false)
             .frame(
                 egui::Frame::new()
                     .fill(scheme.surface)
                     .inner_margin(Margin {
-                        left: 12,
-                        right: 6,
+                        left: 10,
+                        right: 4,
                         top: 12,
                         bottom: 12,
                     }),
@@ -1088,30 +1294,140 @@ impl eframe::App for TgGuiApp {
             .show(ui, |ui| {
                 egui::Frame::new()
                     .fill(scheme.surface_container_low)
-                    .corner_radius(CornerRadius::same(22))
+                    .corner_radius(CornerRadius::same(24))
                     .shadow(floating_shadow(scheme.dark))
-                    .inner_margin(Margin::symmetric(12, 12))
+                    .inner_margin(Margin::symmetric(0, 14))
                     .show(ui, |ui| {
                         ui.set_min_height(ui.available_height());
+                        ui.set_width(ui.available_width());
+                        ui.vertical_centered(|ui| {
+                            // Top M3 Expressive Squircle Brand FAB (tertiary_container)
+                            if icons::icon_button(
+                                ui,
+                                44.0,
+                                15,
+                                "Telegram · Search chats (Ctrl+K)",
+                                scheme.tertiary_container,
+                                state_layer(scheme.tertiary_container, scheme.on_tertiary_container, 0.10),
+                                scheme.on_tertiary_container,
+                                icons::draw_send,
+                            )
+                            .clicked()
+                            {
+                                self.focus_search = true;
+                            }
 
-                        ui.horizontal(|ui| {
-                            let dot_rect = ui.allocate_space(Vec2::splat(10.0)).1;
-                            ui.painter()
-                                .circle_filled(dot_rect.center(), 4.5, scheme.online);
-                            ui.label(
-                                RichText::new("Telegram")
-                                    .size(18.0)
-                                    .strong()
-                                    .color(scheme.on_surface),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(18.0);
+
+                            // M3 Navigation Rail Destinations with animated pill active indicators
+                            for (idx, (tab, label)) in [
+                                (ChatFilter::All, "All"),
+                                (ChatFilter::Unread, "Unread"),
+                                (ChatFilter::Groups, "Groups"),
+                                (ChatFilter::Channels, "Channels"),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let active = self.filter == tab;
+                                let raw_t = ctx.animate_bool_with_time(
+                                    ui.make_persistent_id(("rail_tab", idx)),
+                                    active,
+                                    0.18,
+                                );
+                                let t = emphasized_ease(raw_t);
+
+                                let (item_rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(56.0, 50.0),
+                                    Sense::click(),
+                                );
+                                let pill_rect = egui::Rect::from_center_size(
+                                    egui::Pos2::new(item_rect.center().x, item_rect.top() + 16.0),
+                                    Vec2::new(34.0 + 18.0 * t, 30.0),
+                                );
+                                let p = ui.painter();
+                                if t > 0.01 {
+                                    p.rect_filled(
+                                        pill_rect,
+                                        CornerRadius::same(15),
+                                        lerp_color(Color32::TRANSPARENT, scheme.secondary_container, t),
+                                    );
+                                } else if resp.hovered() {
+                                    p.rect_filled(
+                                        egui::Rect::from_center_size(
+                                            pill_rect.center(),
+                                            Vec2::new(50.0, 30.0),
+                                        ),
+                                        CornerRadius::same(15),
+                                        state_layer(scheme.surface_container_low, scheme.on_surface, 0.08),
+                                    );
+                                }
+
+                                let icon_fg = lerp_color(
+                                    scheme.on_surface_variant,
+                                    scheme.on_secondary_container,
+                                    t,
+                                );
+                                let icon_rect = egui::Rect::from_center_size(
+                                    pill_rect.center(),
+                                    Vec2::splat(22.0),
+                                );
+                                match tab {
+                                    ChatFilter::All => icons::draw_rail_chats(p, icon_rect, icon_fg, active),
+                                    ChatFilter::Unread => icons::draw_rail_unread(p, icon_rect, icon_fg, active),
+                                    ChatFilter::Groups => icons::draw_rail_groups(p, icon_rect, icon_fg, active),
+                                    ChatFilter::Channels => icons::draw_rail_channels(p, icon_rect, icon_fg, active),
+                                }
+
+                                // Live pill badge on Unread rail destination
+                                if tab == ChatFilter::Unread && unread_total > 0 {
+                                    let badge_text = if unread_total > 99 {
+                                        "99+".to_string()
+                                    } else {
+                                        unread_total.to_string()
+                                    };
+                                    let badge_pos = egui::Pos2::new(
+                                        pill_rect.right() - 6.0,
+                                        pill_rect.top() + 4.0,
+                                    );
+                                    let badge_rect = egui::Rect::from_center_size(
+                                        badge_pos,
+                                        Vec2::new((badge_text.len() as f32 * 6.0 + 8.0).max(16.0), 14.0),
+                                    );
+                                    p.rect_filled(badge_rect, CornerRadius::same(7), scheme.primary);
+                                    p.text(
+                                        badge_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        badge_text,
+                                        bold_font(9.5),
+                                        scheme.on_primary,
+                                    );
+                                }
+
+                                p.text(
+                                    egui::Pos2::new(item_rect.center().x, item_rect.bottom() - 8.0),
+                                    egui::Align2::CENTER_CENTER,
+                                    label,
+                                    if active { bold_font(10.5) } else { egui::FontId::proportional(10.5) },
+                                    if active { scheme.on_surface } else { scheme.on_surface_variant },
+                                );
+
+                                if resp.clicked() {
+                                    self.filter = tab;
+                                }
+                                ui.add_space(6.0);
+                            }
+
+                            // Bottom-anchored Material You Theme & Utility Controls
+                            ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.y = 8.0;
                                 if icons::icon_button(
                                     ui,
-                                    32.0,
-                                    16,
+                                    36.0,
+                                    18,
                                     "Refresh chats",
                                     Color32::TRANSPARENT,
-                                    scheme.surface_container_high,
+                                    state_layer(scheme.surface_container_low, scheme.on_surface, 0.08),
                                     scheme.on_surface_variant,
                                     icons::draw_refresh,
                                 )
@@ -1119,13 +1435,14 @@ impl eframe::App for TgGuiApp {
                                 {
                                     let _ = self.cmd_tx.send(TgCmd::LoadDialogs);
                                 }
+
                                 if icons::icon_button(
                                     ui,
-                                    32.0,
-                                    16,
+                                    36.0,
+                                    18,
                                     "Toggle Dark / Light (Ctrl+L)",
                                     Color32::TRANSPARENT,
-                                    scheme.surface_container_high,
+                                    state_layer(scheme.surface_container_low, scheme.on_surface, 0.08),
                                     scheme.on_surface_variant,
                                     if self.dark_mode { icons::draw_sun } else { icons::draw_moon },
                                 )
@@ -1134,20 +1451,104 @@ impl eframe::App for TgGuiApp {
                                     self.dark_mode = !self.dark_mode;
                                     self.theme_dirty = true;
                                 }
-                                if icons::icon_button(
-                                    ui,
-                                    32.0,
-                                    16,
-                                    &format!("Material You Color: {}", self.seed.label()),
-                                    Color32::TRANSPARENT,
-                                    scheme.surface_container_high,
-                                    self.seed.swatch(),
-                                    icons::draw_palette_dot,
-                                )
-                                .clicked()
+
+                                let (pal_rect, pal_resp) = ui.allocate_exact_size(
+                                    Vec2::splat(40.0),
+                                    Sense::click(),
+                                );
+                                let pal_bg = if self.show_theme_sheet {
+                                    scheme.secondary_container
+                                } else if pal_resp.hovered() {
+                                    state_layer(scheme.surface_container_low, scheme.on_surface, 0.08)
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                if pal_bg != Color32::TRANSPARENT {
+                                    ui.painter()
+                                        .rect_filled(pal_rect, CornerRadius::same(20), pal_bg);
+                                }
+                                icons::draw_rail_palette(
+                                    ui.painter(),
+                                    pal_rect,
+                                    scheme.primary,
+                                    scheme.tertiary,
+                                    if self.show_theme_sheet {
+                                        scheme.on_secondary_container
+                                    } else {
+                                        scheme.outline_variant
+                                    },
+                                );
+                                if pal_resp
+                                    .on_hover_text(format!(
+                                        "Material You Theme: {} (Ctrl+T)",
+                                        self.seed.label()
+                                    ))
+                                    .clicked()
                                 {
-                                    self.seed = self.seed.next();
-                                    self.theme_dirty = true;
+                                    self.show_theme_sheet = !self.show_theme_sheet;
+                                }
+                            });
+                        });
+                    });
+            });
+
+        // Left Material You Floating Dialogs Card
+        let mut avatars_to_fetch: Vec<(PeerRef, PeerId)> = Vec::new();
+        egui::Panel::left("dialogs_panel")
+            .default_size(312.0)
+            .min_size(250.0)
+            .max_size(420.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(scheme.surface)
+                    .inner_margin(Margin {
+                        left: 6,
+                        right: 6,
+                        top: 12,
+                        bottom: 12,
+                    }),
+            )
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .fill(scheme.surface_container_low)
+                    .corner_radius(CornerRadius::same(24))
+                    .shadow(floating_shadow(scheme.dark))
+                    .inner_margin(Margin::symmetric(12, 14))
+                    .show(ui, |ui| {
+                        ui.set_min_height(ui.available_height());
+
+                        ui.horizontal(|ui| {
+                            let dot_rect = ui.allocate_space(Vec2::splat(10.0)).1;
+                            ui.painter()
+                                .circle_filled(dot_rect.center(), 4.5, scheme.online);
+                            let heading = match self.filter {
+                                ChatFilter::All => "Chats",
+                                ChatFilter::Unread => "Unread",
+                                ChatFilter::Groups => "Groups",
+                                ChatFilter::Channels => "Channels",
+                            };
+                            ui.label(
+                                RichText::new(heading)
+                                    .font(bold_font(19.5))
+                                    .color(scheme.on_surface),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let chip_resp = egui::Frame::new()
+                                    .fill(scheme.secondary_container)
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(Margin::symmetric(9, 3))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(self.seed.label())
+                                                .size(11.0)
+                                                .color(scheme.on_secondary_container),
+                                        );
+                                    })
+                                    .response
+                                    .interact(Sense::click())
+                                    .on_hover_text("Open Material You palette (Ctrl+T)");
+                                if chip_resp.clicked() {
+                                    self.show_theme_sheet = !self.show_theme_sheet;
                                 }
                             });
                         });
@@ -1156,8 +1557,8 @@ impl eframe::App for TgGuiApp {
 
                         egui::Frame::new()
                             .fill(scheme.surface_container_high)
-                            .corner_radius(CornerRadius::same(20))
-                            .inner_margin(Margin::symmetric(12, 6))
+                            .corner_radius(CornerRadius::same(22))
+                            .inner_margin(Margin::symmetric(12, 7))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     let icon_rect = ui.allocate_space(Vec2::splat(18.0)).1;
@@ -1169,7 +1570,7 @@ impl eframe::App for TgGuiApp {
                                     let resp = ui.add(
                                         egui::TextEdit::singleline(&mut self.search)
                                             .frame(egui::Frame::NONE)
-                                            .hint_text("Search (Ctrl+K)")
+                                            .hint_text("Search chats (Ctrl+K)")
                                             .desired_width(ui.available_width() - 22.0),
                                     );
                                     if self.focus_search {
@@ -1183,7 +1584,7 @@ impl eframe::App for TgGuiApp {
                                             9,
                                             "Clear",
                                             Color32::TRANSPARENT,
-                                            scheme.surface_container_highest,
+                                            state_layer(scheme.surface_container_high, scheme.on_surface, 0.10),
                                             scheme.on_surface_variant,
                                             icons::draw_close,
                                         )
@@ -1193,54 +1594,6 @@ impl eframe::App for TgGuiApp {
                                     }
                                 });
                             });
-
-                        ui.add_space(10.0);
-
-                        let unread_total = self.dialogs.iter().filter(|d| d.unread > 0).count();
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            for (tab, label) in [
-                                (ChatFilter::All, "All".to_string()),
-                                (
-                                    ChatFilter::Unread,
-                                    if unread_total > 0 {
-                                        format!("Unread ({unread_total})")
-                                    } else {
-                                        "Unread".to_string()
-                                    },
-                                ),
-                                (ChatFilter::Groups, "Groups".to_string()),
-                                (ChatFilter::Channels, "Channels".to_string()),
-                            ] {
-                                let active = self.filter == tab;
-                                let fill = if active {
-                                    scheme.secondary_container
-                                } else {
-                                    Color32::TRANSPARENT
-                                };
-                                let fg = if active {
-                                    scheme.on_secondary_container
-                                } else {
-                                    scheme.on_surface_variant
-                                };
-                                let stroke = if active {
-                                    Stroke::NONE
-                                } else {
-                                    Stroke::new(1.0, scheme.outline_variant)
-                                };
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new(label).size(12.0).color(fg))
-                                            .fill(fill)
-                                            .stroke(stroke)
-                                            .corner_radius(CornerRadius::same(10)),
-                                    )
-                                    .clicked()
-                                {
-                                    self.filter = tab;
-                                }
-                            }
-                        });
 
                         ui.add_space(10.0);
 
@@ -1267,12 +1620,13 @@ impl eframe::App for TgGuiApp {
                                     }
 
                                     let selected = self.active_peer == Some(d.peer_id);
-                                    let sel_t = ctx.animate_bool_with_time(
+                                    let raw_sel = ctx.animate_bool_with_time(
                                         ui.make_persistent_id(("dialog_sel", d.peer_id)),
                                         selected,
-                                        0.18,
+                                        0.20,
                                     );
-                                    let card_r = (14.0 + 8.0 * sel_t).round() as u8;
+                                    let sel_t = emphasized_ease(raw_sel);
+                                    let card_r = (16.0 + 6.0 * sel_t).round() as u8;
                                     let bg = lerp_color(
                                         Color32::TRANSPARENT,
                                         scheme.primary_container,
@@ -1290,6 +1644,11 @@ impl eframe::App for TgGuiApp {
                                     );
 
                                     let av_tex = self.avatar_textures.get(&d.peer_id);
+                                    let av_cutout = lerp_color(
+                                        scheme.surface_container_low,
+                                        scheme.primary_container,
+                                        sel_t,
+                                    );
                                     let resp = egui::Frame::new()
                                         .fill(bg)
                                         .corner_radius(CornerRadius::same(card_r))
@@ -1298,8 +1657,15 @@ impl eframe::App for TgGuiApp {
                                             ui.set_width(ui.available_width());
                                             ui.horizontal(|ui| {
                                                 let seed = d.peer_id.bare_id().unwrap_or(0) as u64;
-                                                icons::draw_avatar(
-                                                    ui, 42.0, &d.title, seed, &scheme, av_tex,
+                                                icons::draw_avatar_with_status(
+                                                    ui,
+                                                    42.0,
+                                                    &d.title,
+                                                    seed,
+                                                    &scheme,
+                                                    av_tex,
+                                                    d.is_online,
+                                                    av_cutout,
                                                 );
                                                 ui.add_space(6.0);
                                                 ui.vertical(|ui| {
@@ -1310,8 +1676,7 @@ impl eframe::App for TgGuiApp {
                                                                 "{pin}{}",
                                                                 truncate(&d.title, 20)
                                                             ))
-                                                            .size(14.0)
-                                                            .strong()
+                                                            .font(bold_font(14.0))
                                                             .color(title_fg),
                                                         );
                                                         ui.with_layout(
@@ -1382,7 +1747,11 @@ impl eframe::App for TgGuiApp {
                                         ui.painter().rect_filled(
                                             resp.rect,
                                             CornerRadius::same(card_r),
-                                            scheme.surface_container_high.gamma_multiply(0.45),
+                                            state_layer(
+                                                Color32::TRANSPARENT,
+                                                scheme.on_surface,
+                                                0.08,
+                                            ),
                                         );
                                     }
                                     if resp.clicked() {
@@ -1482,18 +1851,27 @@ impl eframe::App for TgGuiApp {
                                 ui.horizontal(|ui| {
                                     let seed = dialog.peer_id.bare_id().unwrap_or(0) as u64;
                                     let av = self.avatar_textures.get(&dialog.peer_id);
+                                    let info = self.peer_info.get(&active_peer);
+                                    let online = info.map(|i| i.is_online).unwrap_or(dialog.is_online);
                                     let hdr = ui
                                         .horizontal(|ui| {
-                                            icons::draw_avatar(ui, 38.0, &dialog.title, seed, &scheme, av);
+                                            icons::draw_avatar_with_status(
+                                                ui,
+                                                38.0,
+                                                &dialog.title,
+                                                seed,
+                                                &scheme,
+                                                av,
+                                                online,
+                                                scheme.surface_container_low,
+                                            );
                                             ui.add_space(6.0);
                                             ui.vertical(|ui| {
                                                 ui.label(
                                                     RichText::new(&dialog.title)
-                                                        .size(16.0)
-                                                        .strong()
+                                                        .font(bold_font(16.0))
                                                         .color(scheme.on_surface),
                                                 );
-                                                let info = self.peer_info.get(&active_peer);
                                                 let subtitle = info
                                                     .map(|i| {
                                                         if let Some(c) = i.members_count {
@@ -1503,7 +1881,6 @@ impl eframe::App for TgGuiApp {
                                                         }
                                                     })
                                                     .unwrap_or_else(|| dialog.status_text.clone());
-                                                let online = info.map(|i| i.is_online).unwrap_or(dialog.is_online);
                                                 ui.label(
                                                     RichText::new(subtitle).size(12.0).color(if online {
                                                         scheme.online
@@ -2360,31 +2737,40 @@ impl eframe::App for TgGuiApp {
                     self.hovered_msg_id = None;
                 }
 
-                // Floating Scroll-to-Bottom FAB when scrolled up
+                // Floating Scroll-to-Bottom FAB (M3 Expressive tertiary_container + ambient shadow)
                 if self.scrolled_up && scroll_area_rect.width() > 100.0 {
                     let fab_pos = egui::Pos2::new(
-                        scroll_area_rect.right() - 48.0,
-                        scroll_area_rect.bottom() - 48.0,
+                        scroll_area_rect.right() - 52.0,
+                        scroll_area_rect.bottom() - 52.0,
                     );
                     egui::Area::new(egui::Id::unique("scroll_bottom_fab"))
                         .order(egui::Order::Foreground)
                         .fixed_pos(fab_pos)
                         .show(&ctx, |ui| {
-                            if icons::icon_button(
-                                ui,
-                                38.0,
-                                19,
-                                "Scroll to bottom",
-                                scheme.secondary_container,
-                                scheme.primary_container,
-                                scheme.on_secondary_container,
-                                icons::draw_arrow_down,
-                            )
-                            .clicked()
-                            {
-                                self.scrolled_up = false;
-                                self.scroll_to_bottom = true;
-                            }
+                            egui::Frame::new()
+                                .corner_radius(CornerRadius::same(16))
+                                .shadow(floating_shadow(scheme.dark))
+                                .show(ui, |ui| {
+                                    if icons::icon_button(
+                                        ui,
+                                        42.0,
+                                        16,
+                                        "Scroll to bottom",
+                                        scheme.tertiary_container,
+                                        state_layer(
+                                            scheme.tertiary_container,
+                                            scheme.on_tertiary_container,
+                                            0.10,
+                                        ),
+                                        scheme.on_tertiary_container,
+                                        icons::draw_arrow_down,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.scrolled_up = false;
+                                        self.scroll_to_bottom = true;
+                                    }
+                                });
                         });
                 }
 
@@ -2532,12 +2918,13 @@ impl eframe::App for TgGuiApp {
                             ui.add_space(6.0);
 
                             let has_text = !self.input_text.trim().is_empty();
-                            let active_t = ctx.animate_bool_with_time(
+                            let raw_t = ctx.animate_bool_with_time(
                                 ui.make_persistent_id("send_fab_morph"),
                                 has_text,
-                                0.18,
+                                0.20,
                             );
-                            let fab_r = (20.0 - 7.0 * active_t).round() as u8;
+                            let active_t = emphasized_ease(raw_t);
+                            let fab_r = (21.0 - 7.0 * active_t).round() as u8;
                             let fab_bg = lerp_color(
                                 scheme.surface_container_high,
                                 scheme.primary,
@@ -2555,9 +2942,9 @@ impl eframe::App for TgGuiApp {
                                 "Send (Enter)",
                                 fab_bg,
                                 if has_text {
-                                    scheme.primary.gamma_multiply(1.08)
+                                    state_layer(scheme.primary, scheme.on_primary, 0.10)
                                 } else {
-                                    scheme.surface_container_highest
+                                    state_layer(scheme.surface_container_high, scheme.on_surface, 0.08)
                                 },
                                 fab_fg,
                                 icons::draw_send,
@@ -2577,6 +2964,7 @@ impl eframe::App for TgGuiApp {
 
         self.render_forward_modal(&ctx, &scheme);
         self.render_lightbox(&ctx, &scheme);
+        self.render_theme_sheet(&ctx, &scheme);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
