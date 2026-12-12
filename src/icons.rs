@@ -246,21 +246,21 @@ pub fn draw_arrow_down(p: &egui::Painter, rect: Rect, color: Color32) {
     p.line_segment([Pos2::new(c.x + s * 0.8, c.y + s * 0.2), Pos2::new(c.x, c.y + s)], st);
 }
 
-/// Maps Telegram emoji reactions to crisp symbols guaranteed to render without tofu boxes in egui.
+/// Maps Telegram emoji reactions to crisp symbols guaranteed to render without tofu boxes in NotoSans.
 pub fn safe_reaction_label(emoji: &str) -> &'static str {
     match emoji {
         "👍" | "👍🏻" | "👍🏼" | "👍🏽" => "+1",
         "👎" => "-1",
         "❤️" | "❤" | "🩷" | "🧡" | "💛" | "💚" | "💙" | "💜" => "♥",
-        "🔥" => "★",
+        "🔥" => "*",
         "😁" | "😂" | "🤣" => ":D",
         "😢" | "😭" => ":'(",
         "😮" | "😱" | "🤯" => ":O",
-        "🎉" | "👏" => "✦",
+        "🎉" | "👏" => "!",
         "👌" => "OK",
         "🙏" => "++",
-        "⚡" => "⚡",
-        _ => "●",
+        "⚡" => "~",
+        _ => "•",
     }
 }
 

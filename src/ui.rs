@@ -1748,12 +1748,6 @@ impl eframe::App for TgGuiApp {
                                         }
                                     };
 
-                                    let align = if m.outgoing {
-                                        egui::Align::Max
-                                    } else {
-                                        egui::Align::Min
-                                    };
-
                                     let is_sticker = m.media_kind == MediaKind::Sticker
                                         && self.media_textures.contains_key(&m.id);
                                     let bubble_bg = if is_sticker {
@@ -1773,43 +1767,89 @@ impl eframe::App for TgGuiApp {
                                     } else {
                                         scheme.on_surface_variant
                                     };
-                                    let max_w = (ui.available_width() * 0.64).clamp(220.0, 520.0);
+                                    let max_w = (ui.available_width() * 0.64).clamp(220.0, 500.0);
+
+                                    // Compute tight intrinsic max width so outgoing & photo bubbles never stretch to max_w
+                                    let mut desired_w: f32 = 88.0;
+                                    if !m.text.is_empty() {
+                                        let tw = ui.fonts_mut(|f| {
+                                            f.layout_no_wrap(
+                                                m.text.clone(),
+                                                egui::FontId::proportional(14.5),
+                                                text_fg,
+                                            )
+                                            .size()
+                                            .x
+                                        });
+                                        desired_w = desired_w.max(tw + 6.0);
+                                    }
+                                    if !m.outgoing && !grouped_with_prev && !is_sticker {
+                                        let sw = ui.fonts_mut(|f| {
+                                            f.layout_no_wrap(
+                                                m.sender.clone(),
+                                                egui::FontId::proportional(12.5),
+                                                text_fg,
+                                            )
+                                            .size()
+                                            .x
+                                        });
+                                        desired_w = desired_w.max(sw + 6.0);
+                                    }
+                                    if let Some(tex) = self.media_textures.get(&m.id) {
+                                        let sz = tex.resolution_vec2();
+                                        let max_dim = if is_sticker { 145.0 } else { 320.0 };
+                                        let scale = (max_dim / sz.x).min(260.0 / sz.y).min(1.0);
+                                        desired_w = desired_w.max(sz.x * scale + 2.0);
+                                    } else if m.media_label.is_some() || m.reply_to_id.is_some() {
+                                        desired_w = desired_w.max(220.0);
+                                    }
+                                    if !m.reactions.is_empty() {
+                                        desired_w =
+                                            desired_w.max(m.reactions.len() as f32 * 46.0 + 70.0);
+                                    }
+                                    let tight_w = desired_w.min(max_w);
+
+                                    let row_layout = if m.outgoing {
+                                        egui::Layout::right_to_left(egui::Align::TOP)
+                                    } else {
+                                        egui::Layout::left_to_right(egui::Align::TOP)
+                                    };
 
                                     let bubble_rect = ui
-                                        .with_layout(egui::Layout::top_down(align), |ui| {
-                                            let row_resp = ui
-                                                .horizontal(|ui| {
-                                                    // Incoming message avatar column (32px, shown on last message of group)
-                                                    if !m.outgoing {
-                                                        if !grouped_with_next {
-                                                            let spid = m.sender_peer_id.unwrap_or(dialog.peer_id);
-                                                            let av_tex = self.avatar_textures.get(&spid);
-                                                            icons::draw_avatar(
-                                                                ui,
-                                                                32.0,
-                                                                &m.sender,
-                                                                m.sender_color_seed,
-                                                                &scheme,
-                                                                av_tex,
-                                                            );
-                                                        } else {
-                                                            ui.add_space(32.0);
-                                                        }
-                                                        ui.add_space(4.0);
-                                                    }
+                                        .with_layout(row_layout, |ui| {
+                                            // Incoming message avatar column (32px, shown on last message of group)
+                                            if !m.outgoing {
+                                                if !grouped_with_next {
+                                                    let spid = m.sender_peer_id.unwrap_or(dialog.peer_id);
+                                                    let av_tex = self.avatar_textures.get(&spid);
+                                                    icons::draw_avatar(
+                                                        ui,
+                                                        32.0,
+                                                        &m.sender,
+                                                        m.sender_color_seed,
+                                                        &scheme,
+                                                        av_tex,
+                                                    );
+                                                } else {
+                                                    ui.add_space(32.0);
+                                                }
+                                                ui.add_space(4.0);
+                                            }
 
-                                                    // Compact intrinsic-width bubble (NEVER stretches to max_w!)
-                                                    let b_resp = egui::Frame::new()
-                                                        .fill(bubble_bg)
-                                                        .corner_radius(rounding)
-                                                        .inner_margin(if is_sticker {
-                                                            Margin::same(4)
-                                                        } else {
-                                                            Margin::symmetric(13, 8)
-                                                        })
-                                                        .show(ui, |ui| {
-                                                            ui.set_max_width(max_w);
-                                                            ui.vertical(|ui| {
+                                            // Compact intrinsic-width bubble (NEVER stretches to max_w!)
+                                            let b_resp = egui::Frame::new()
+                                                .fill(bubble_bg)
+                                                .corner_radius(rounding)
+                                                .inner_margin(if is_sticker {
+                                                    Margin::same(4)
+                                                } else {
+                                                    Margin::symmetric(13, 8)
+                                                })
+                                                .show(ui, |ui| {
+                                                    ui.with_layout(
+                                                        egui::Layout::top_down(egui::Align::LEFT),
+                                                        |ui| {
+                                                            ui.set_max_width(tight_w);
                                                                 // Sender name (first msg in incoming group)
                                                                 if !m.outgoing && !grouped_with_prev && !is_sticker {
                                                                     ui.label(
@@ -2079,50 +2119,48 @@ impl eframe::App for TgGuiApp {
                                                                             .color(meta_fg),
                                                                     );
                                                                 });
-                                                            });
-                                                        })
-                                                        .response;
-
-                                                    b_resp.context_menu(|ui| {
-                                                        if ui.button("Reply").clicked() {
-                                                            let preview = if m.text.is_empty() {
-                                                                m.media_label.clone().unwrap_or_else(|| "media".to_string())
-                                                            } else {
-                                                                truncate(&m.text, 40)
-                                                            };
-                                                            action_reply = Some((m.id, format!("{}: {preview}", m.sender)));
-                                                            ui.close();
-                                                        }
-                                                        if m.outgoing && ui.button("Edit").clicked() {
-                                                            action_edit = Some((m.id, m.text.clone()));
-                                                            ui.close();
-                                                        }
-                                                        if ui.button("Forward").clicked() {
-                                                            action_forward = Some(m.id);
-                                                            ui.close();
-                                                        }
-                                                        if ui.button("Pin").clicked() {
-                                                            action_pin = Some(m.id);
-                                                            ui.close();
-                                                        }
-                                                        if ui.button("Copy text").clicked() {
-                                                            ctx.copy_text(m.text.clone());
-                                                            ui.close();
-                                                        }
-                                                        if m.has_downloadable_media && ui.button("Open media").clicked() {
-                                                            action_open_media = Some((m.id, m.media_kind == MediaKind::Voice));
-                                                            ui.close();
-                                                        }
-                                                        if ui.button(RichText::new("Delete").color(scheme.error)).clicked() {
-                                                            action_delete = Some(m.id);
-                                                            ui.close();
-                                                        }
-                                                    });
-
-                                                    b_resp.rect
+                                                            },
+                                                        );
                                                 })
-                                                .inner;
-                                            row_resp
+                                                .response;
+
+                                            b_resp.context_menu(|ui| {
+                                                if ui.button("Reply").clicked() {
+                                                    let preview = if m.text.is_empty() {
+                                                        m.media_label.clone().unwrap_or_else(|| "media".to_string())
+                                                    } else {
+                                                        truncate(&m.text, 40)
+                                                    };
+                                                    action_reply = Some((m.id, format!("{}: {preview}", m.sender)));
+                                                    ui.close();
+                                                }
+                                                if m.outgoing && ui.button("Edit").clicked() {
+                                                    action_edit = Some((m.id, m.text.clone()));
+                                                    ui.close();
+                                                }
+                                                if ui.button("Forward").clicked() {
+                                                    action_forward = Some(m.id);
+                                                    ui.close();
+                                                }
+                                                if ui.button("Pin").clicked() {
+                                                    action_pin = Some(m.id);
+                                                    ui.close();
+                                                }
+                                                if ui.button("Copy text").clicked() {
+                                                    ctx.copy_text(m.text.clone());
+                                                    ui.close();
+                                                }
+                                                if m.has_downloadable_media && ui.button("Open media").clicked() {
+                                                    action_open_media = Some((m.id, m.media_kind == MediaKind::Voice));
+                                                    ui.close();
+                                                }
+                                                if ui.button(RichText::new("Delete").color(scheme.error)).clicked() {
+                                                    action_delete = Some(m.id);
+                                                    ui.close();
+                                                }
+                                            });
+
+                                            b_resp.rect
                                         })
                                         .inner;
 
@@ -2175,11 +2213,11 @@ impl eframe::App for TgGuiApp {
                         scroll_area_rect = scroll_out.inner_rect;
                         let max_scroll =
                             (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
-                        self.scrolled_up =
-                            max_scroll > 40.0 && (max_scroll - scroll_out.state.offset().y) > 80.0;
+                        self.scrolled_up = max_scroll > 40.0
+                            && (max_scroll - scroll_out.state.clamped_offset().y) > 80.0;
 
                         // Auto-load older messages when scrolled near top
-                        if scroll_out.state.offset().y < 36.0
+                        if scroll_out.state.clamped_offset().y < 36.0
                             && max_scroll > 20.0
                             && self.chat_search_results.is_none()
                             && !self.loading_older.contains(&active_peer)
