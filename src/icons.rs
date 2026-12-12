@@ -203,6 +203,67 @@ pub fn draw_play(p: &egui::Painter, rect: Rect, color: Color32) {
     ));
 }
 
+pub fn draw_heart(p: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) * 0.22;
+    p.circle_filled(Pos2::new(c.x - s * 0.55, c.y - s * 0.25), s * 0.62, color);
+    p.circle_filled(Pos2::new(c.x + s * 0.55, c.y - s * 0.25), s * 0.62, color);
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(c.x - s * 1.12, c.y - s * 0.05),
+            Pos2::new(c.x + s * 1.12, c.y - s * 0.05),
+            Pos2::new(c.x, c.y + s * 1.15),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+pub fn draw_thumb_up(p: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) * 0.26;
+    let st = Stroke::new(1.75, color);
+    // Clean stylized checkmark/like glyph
+    p.line_segment([Pos2::new(c.x - s * 0.9, c.y + s * 0.1), Pos2::new(c.x - s * 0.2, c.y + s * 0.75)], st);
+    p.line_segment([Pos2::new(c.x - s * 0.2, c.y + s * 0.75), Pos2::new(c.x + s * 0.95, c.y - s * 0.65)], st);
+}
+
+pub fn draw_star(p: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.28;
+    let st = Stroke::new(1.6, color);
+    p.line_segment([Pos2::new(c.x, c.y - r), Pos2::new(c.x, c.y + r)], st);
+    p.line_segment([Pos2::new(c.x - r * 0.85, c.y - r * 0.5), Pos2::new(c.x + r * 0.85, c.y + r * 0.5)], st);
+    p.line_segment([Pos2::new(c.x - r * 0.85, c.y + r * 0.5), Pos2::new(c.x + r * 0.85, c.y - r * 0.5)], st);
+}
+
+pub fn draw_arrow_down(p: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) * 0.24;
+    let st = Stroke::new(2.0, color);
+    p.line_segment([Pos2::new(c.x, c.y - s), Pos2::new(c.x, c.y + s)], st);
+    p.line_segment([Pos2::new(c.x - s * 0.8, c.y + s * 0.2), Pos2::new(c.x, c.y + s)], st);
+    p.line_segment([Pos2::new(c.x + s * 0.8, c.y + s * 0.2), Pos2::new(c.x, c.y + s)], st);
+}
+
+/// Maps Telegram emoji reactions to crisp symbols guaranteed to render without tofu boxes in egui.
+pub fn safe_reaction_label(emoji: &str) -> &'static str {
+    match emoji {
+        "👍" | "👍🏻" | "👍🏼" | "👍🏽" => "+1",
+        "👎" => "-1",
+        "❤️" | "❤" | "🩷" | "🧡" | "💛" | "💚" | "💙" | "💜" => "♥",
+        "🔥" => "★",
+        "😁" | "😂" | "🤣" => ":D",
+        "😢" | "😭" => ":'(",
+        "😮" | "😱" | "🤯" => ":O",
+        "🎉" | "👏" => "✦",
+        "👌" => "OK",
+        "🙏" => "++",
+        "⚡" => "⚡",
+        _ => "●",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

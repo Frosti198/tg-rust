@@ -188,10 +188,13 @@ pub async fn run_demo_worker(
               reply_to_id: Option<i32>,
               media_kind: MediaKind,
               media_label: Option<&str>,
-              reactions: Vec<(&str, i32, bool)>| ChatMessage {
+              reactions: Vec<(&str, i32, bool)>| {
+        let spid = PeerId::user_unchecked(seed as i64 + 5000);
+        ChatMessage {
         id,
         peer_id,
         sender: sender.to_string(),
+        sender_peer_id: if outgoing { None } else { Some(spid) },
         sender_color_seed: seed,
         outgoing,
         text: text.to_string(),
@@ -224,6 +227,7 @@ pub async fn run_demo_worker(
             })
             .collect(),
         edited: false,
+    }
     };
 
     store.insert(
@@ -284,7 +288,7 @@ pub async fn run_demo_worker(
     emit(&evt_tx, &ctx, TgEvent::Status("Demo Mode · Click header for Info · Hover messages for actions".to_string()));
 
     if let Some(msgs) = store.get(&p_design).cloned() {
-        emit(&evt_tx, &ctx, TgEvent::HistoryLoaded { peer_id: p_design, messages: msgs, prepend: false });
+        emit(&evt_tx, &ctx, TgEvent::HistoryLoaded { peer_id: p_design, messages: msgs, prepend: false, reached_top: false });
     }
 
     while let Some(cmd) = cmd_rx.recv().await {
@@ -292,7 +296,7 @@ pub async fn run_demo_worker(
             TgCmd::Shutdown => break,
             TgCmd::OpenChat { peer_id, .. } => {
                 let msgs = store.get(&peer_id).cloned().unwrap_or_default();
-                emit(&evt_tx, &ctx, TgEvent::HistoryLoaded { peer_id, messages: msgs, prepend: false });
+                emit(&evt_tx, &ctx, TgEvent::HistoryLoaded { peer_id, messages: msgs, prepend: false, reached_top: false });
             }
             TgCmd::LoadAvatar { peer_id, .. } => {
                 let (w, h, rgba) = generate_demo_avatar(peer_id.bare_id().unwrap_or(0) as u64);
@@ -336,7 +340,7 @@ pub async fn run_demo_worker(
             TgCmd::LoadOlder { peer_id, offset_id, .. } => {
                 let older = mk(offset_id - 1, peer_id, "Archive", 5, false, "Earlier history message loaded in demo.", yesterday - 7200, None, MediaKind::None, None, vec![]);
                 store.entry(peer_id).or_default().insert(0, older.clone());
-                emit(&evt_tx, &ctx, TgEvent::HistoryLoaded { peer_id, messages: vec![older], prepend: true });
+                emit(&evt_tx, &ctx, TgEvent::HistoryLoaded { peer_id, messages: vec![older], prepend: true, reached_top: true });
             }
             TgCmd::SendMessage { peer_id, text, reply_to, .. } => {
                 next_id += 1;
@@ -360,6 +364,7 @@ pub async fn run_demo_worker(
                             id: bot_id,
                             peer_id,
                             sender: who,
+                            sender_peer_id: None,
                             sender_color_seed: seed,
                             outgoing: false,
                             text: format!("Принято в демо! «{}» — всё работает плавно.", text),

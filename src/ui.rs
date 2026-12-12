@@ -15,7 +15,7 @@ use crate::theme::{
     M3Scheme, SeedTheme, draw_ambient_glow, floating_shadow, lerp_color, load_system_fonts,
 };
 
-const MAX_CACHED_MESSAGES: usize = 200;
+const MAX_CACHED_MESSAGES: usize = 1000;
 const MAX_MEDIA_TEXTURES: usize = 64;
 const MAX_AVATAR_TEXTURES: usize = 128;
 
@@ -64,6 +64,11 @@ pub struct TgGuiApp {
 
     active_peer: Option<PeerId>,
     messages: HashMap<PeerId, Vec<ChatMessage>>,
+    loading_chat: HashSet<PeerId>,
+    loading_older: HashSet<PeerId>,
+    reached_top: HashSet<PeerId>,
+    scrolled_up: bool,
+    hovered_msg_id: Option<i32>,
 
     // Right Profile / Chat Info drawer
     show_info: bool,
@@ -128,6 +133,11 @@ impl TgGuiApp {
             focus_search: false,
             active_peer: None,
             messages: HashMap::new(),
+            loading_chat: HashSet::new(),
+            loading_older: HashSet::new(),
+            reached_top: HashSet::new(),
+            scrolled_up: false,
+            hovered_msg_id: None,
             show_info: false,
             peer_info: HashMap::new(),
             show_chat_search: false,
@@ -230,7 +240,13 @@ impl TgGuiApp {
                     peer_id,
                     messages,
                     prepend,
+                    reached_top,
                 } => {
+                    self.loading_chat.remove(&peer_id);
+                    self.loading_older.remove(&peer_id);
+                    if reached_top {
+                        self.reached_top.insert(peer_id);
+                    }
                     let entry = self.messages.entry(peer_id).or_default();
                     if prepend {
                         let added = messages.len();
@@ -244,8 +260,23 @@ impl TgGuiApp {
                         *entry = combined;
                         self.status = format!("Loaded {added} older messages");
                     } else {
-                        *entry = messages;
-                        self.scroll_to_bottom = true;
+                        // Merge with existing cache cleanly so switching back never flickers
+                        if entry.is_empty() {
+                            *entry = messages;
+                            self.scroll_to_bottom = true;
+                        } else {
+                            let mut combined = std::mem::take(entry);
+                            combined.extend(messages);
+                            combined.sort_by_key(|m| m.id);
+                            combined.dedup_by_key(|m| m.id);
+                            if combined.len() > MAX_CACHED_MESSAGES {
+                                combined.drain(..combined.len() - MAX_CACHED_MESSAGES);
+                            }
+                            *entry = combined;
+                            if !self.scrolled_up {
+                                self.scroll_to_bottom = true;
+                            }
+                        }
                         if let Some(d) = self.dialogs.iter_mut().find(|d| d.peer_id == peer_id) {
                             d.unread = 0;
                         }
@@ -384,7 +415,7 @@ impl TgGuiApp {
         }
     }
 
-    fn request_avatar_if_needed(&mut self, peer_ref: PeerRef, peer_id: PeerId) {
+    fn request_avatar_if_needed(&mut self, peer_ref: Option<PeerRef>, peer_id: PeerId) {
         if !self.avatar_textures.contains_key(&peer_id) && self.requested_avatars.insert(peer_id) {
             let _ = self.cmd_tx.send(TgCmd::LoadAvatar { peer_ref, peer_id });
         }
@@ -987,6 +1018,7 @@ impl TgGuiApp {
         {
             let _ = self.cmd_tx.send(TgCmd::DownloadAndOpenMedia {
                 peer_ref: dialog.peer_ref,
+                peer_id: dialog.peer_id,
                 msg_id,
                 play_audio: false,
             });
@@ -1234,13 +1266,6 @@ impl eframe::App for TgGuiApp {
                                         continue;
                                     }
 
-                                    // Lazily fetch real profile photo for visible dialogs
-                                    if !self.avatar_textures.contains_key(&d.peer_id)
-                                        && !self.requested_avatars.contains(&d.peer_id)
-                                    {
-                                        avatars_to_fetch.push((d.peer_ref, d.peer_id));
-                                    }
-
                                     let selected = self.active_peer == Some(d.peer_id);
                                     let sel_t = ctx.animate_bool_with_time(
                                         ui.make_persistent_id(("dialog_sel", d.peer_id)),
@@ -1347,6 +1372,12 @@ impl eframe::App for TgGuiApp {
                                         .response
                                         .interact(Sense::click());
 
+                                    if ui.is_rect_visible(resp.rect)
+                                        && !self.avatar_textures.contains_key(&d.peer_id)
+                                        && !self.requested_avatars.contains(&d.peer_id)
+                                    {
+                                        avatars_to_fetch.push((d.peer_ref, d.peer_id));
+                                    }
                                     if !selected && resp.hovered() {
                                         ui.painter().rect_filled(
                                             resp.rect,
@@ -1365,15 +1396,23 @@ impl eframe::App for TgGuiApp {
                             self.compose_mode = ComposeMode::New;
                             self.show_chat_search = false;
                             self.chat_search_results = None;
+                            self.hovered_msg_id = None;
+                            self.scrolled_up = false;
+                            self.scroll_to_bottom = true;
+                            if !self.messages.contains_key(&peer_id) {
+                                self.loading_chat.insert(peer_id);
+                            }
                             self.status = format!("Opened {title}");
                             let _ = self.cmd_tx.send(TgCmd::OpenChat { peer_ref, peer_id });
-                            let _ = self.cmd_tx.send(TgCmd::LoadPeerInfo { peer_ref, peer_id });
+                            if !self.peer_info.contains_key(&peer_id) {
+                                let _ = self.cmd_tx.send(TgCmd::LoadPeerInfo { peer_ref, peer_id });
+                            }
                         }
                     });
             });
 
         for (pr, pid) in avatars_to_fetch {
-            self.request_avatar_if_needed(pr, pid);
+            self.request_avatar_if_needed(Some(pr), pid);
         }
 
         // Right Profile / Chat Info Drawer (must be added before CentralPanel)
@@ -1604,19 +1643,57 @@ impl eframe::App for TgGuiApp {
                 let mut action_react: Option<(i32, String, bool)> = None;
                 let mut action_forward = None;
                 let mut action_pin = None;
+                let mut sender_avatars_to_fetch: Vec<PeerId> = Vec::new();
+                let mut hovered_target: Option<(egui::Rect, ChatMessage)> = None;
+                let mut trigger_load_older = false;
+                let mut scroll_area_rect = egui::Rect::NOTHING;
+
+                let is_loading_initial =
+                    self.loading_chat.contains(&active_peer) && msgs.is_empty();
 
                 egui::Frame::new()
                     .inner_margin(Margin::symmetric(18, 6))
                     .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
+                        if is_loading_initial {
+                            ui.allocate_ui(Vec2::new(ui.available_width(), scroll_h), |ui| {
+                                ui.centered_and_justified(|ui| {
+                                    egui::Frame::new()
+                                        .fill(scheme.surface_container)
+                                        .corner_radius(CornerRadius::same(20))
+                                        .inner_margin(Margin::symmetric(20, 12))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spinner();
+                                                ui.label(
+                                                    RichText::new("Loading messages...")
+                                                        .size(14.0)
+                                                        .color(scheme.on_surface_variant),
+                                                );
+                                            });
+                                        });
+                                });
+                            });
+                            return;
+                        }
+
+                        let scroll_out = egui::ScrollArea::vertical()
                             .id_salt(("msgs_scroll", active_peer))
                             .max_height(scroll_h)
                             .auto_shrink([false, false])
-                            .stick_to_bottom(true)
+                            .stick_to_bottom(!self.scrolled_up)
                             .show(ui, |ui| {
-                                if self.scroll_to_bottom {
-                                    ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
-                                    self.scroll_to_bottom = false;
+                                if self.loading_older.contains(&active_peer) {
+                                    ui.vertical_centered(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label(
+                                                RichText::new("Loading older messages...")
+                                                    .size(12.0)
+                                                    .color(scheme.on_surface_variant),
+                                            );
+                                        });
+                                    });
+                                    ui.add_space(6.0);
                                 }
 
                                 let mut prev_day: Option<String> = None;
@@ -1655,18 +1732,6 @@ impl eframe::App for TgGuiApp {
                                             && (next.timestamp - m.timestamp).abs() <= 180
                                     };
 
-                                    // Parallel lazy-load for photos, stickers, video/doc thumbs
-                                    if m.has_preview
-                                        && !self.media_textures.contains_key(&m.id)
-                                        && self.requested_media.insert(m.id)
-                                    {
-                                        let _ = self.cmd_tx.send(TgCmd::LoadMediaPreview {
-                                            peer_ref: dialog.peer_ref,
-                                            msg_id: m.id,
-                                            kind: m.media_kind,
-                                        });
-                                    }
-
                                     let rounding = if m.outgoing {
                                         CornerRadius {
                                             nw: 18,
@@ -1689,391 +1754,601 @@ impl eframe::App for TgGuiApp {
                                         egui::Align::Min
                                     };
 
-                                    ui.with_layout(egui::Layout::top_down(align), |ui| {
-                                        let is_sticker = m.media_kind == MediaKind::Sticker
-                                            && self.media_textures.contains_key(&m.id);
-                                        let bubble_bg = if is_sticker {
-                                            Color32::TRANSPARENT
-                                        } else if m.outgoing {
-                                            scheme.primary_container
-                                        } else {
-                                            scheme.surface_container
-                                        };
-                                        let text_fg = if m.outgoing {
-                                            scheme.on_primary_container
-                                        } else {
-                                            scheme.on_surface
-                                        };
-                                        let meta_fg = if m.outgoing {
-                                            scheme.on_primary_container.gamma_multiply(0.72)
-                                        } else {
-                                            scheme.on_surface_variant
-                                        };
-                                        let max_w =
-                                            (ui.available_width() * 0.68).clamp(240.0, 580.0);
+                                    let is_sticker = m.media_kind == MediaKind::Sticker
+                                        && self.media_textures.contains_key(&m.id);
+                                    let bubble_bg = if is_sticker {
+                                        Color32::TRANSPARENT
+                                    } else if m.outgoing {
+                                        scheme.primary_container
+                                    } else {
+                                        scheme.surface_container
+                                    };
+                                    let text_fg = if m.outgoing {
+                                        scheme.on_primary_container
+                                    } else {
+                                        scheme.on_surface
+                                    };
+                                    let meta_fg = if m.outgoing {
+                                        scheme.on_primary_container.gamma_multiply(0.72)
+                                    } else {
+                                        scheme.on_surface_variant
+                                    };
+                                    let max_w = (ui.available_width() * 0.64).clamp(220.0, 520.0);
 
-                                        let row_resp = egui::Frame::new()
-                                            .fill(bubble_bg)
-                                            .corner_radius(rounding)
-                                            .inner_margin(if is_sticker {
-                                                Margin::same(4)
-                                            } else {
-                                                Margin::symmetric(14, 9)
-                                            })
-                                            .show(ui, |ui| {
-                                                ui.set_max_width(max_w);
-
-                                                if !m.outgoing && !grouped_with_prev && !is_sticker {
-                                                    ui.label(
-                                                        RichText::new(&m.sender)
-                                                            .size(12.5)
-                                                            .strong()
-                                                            .color(scheme.sender_color(
+                                    let bubble_rect = ui
+                                        .with_layout(egui::Layout::top_down(align), |ui| {
+                                            let row_resp = ui
+                                                .horizontal(|ui| {
+                                                    // Incoming message avatar column (32px, shown on last message of group)
+                                                    if !m.outgoing {
+                                                        if !grouped_with_next {
+                                                            let spid = m.sender_peer_id.unwrap_or(dialog.peer_id);
+                                                            let av_tex = self.avatar_textures.get(&spid);
+                                                            icons::draw_avatar(
+                                                                ui,
+                                                                32.0,
+                                                                &m.sender,
                                                                 m.sender_color_seed,
-                                                            )),
-                                                    );
-                                                }
-
-                                                if let Some(rid) = m.reply_to_id {
-                                                    let quote = msgs
-                                                        .iter()
-                                                        .find(|x| x.id == rid)
-                                                        .map(|x| {
-                                                            format!(
-                                                                "{}: {}",
-                                                                x.sender,
-                                                                truncate(&x.text, 55)
-                                                            )
-                                                        })
-                                                        .unwrap_or_else(|| format!("msg #{rid}"));
-                                                    egui::Frame::new()
-                                                        .fill(scheme.tertiary_container)
-                                                        .corner_radius(CornerRadius::same(10))
-                                                        .inner_margin(Margin::symmetric(8, 4))
-                                                        .show(ui, |ui| {
-                                                            ui.label(
-                                                                RichText::new(quote)
-                                                                    .size(12.0)
-                                                                    .color(
-                                                                        scheme
-                                                                            .on_tertiary_container,
-                                                                    ),
+                                                                &scheme,
+                                                                av_tex,
                                                             );
-                                                        });
-                                                    ui.add_space(4.0);
-                                                }
+                                                        } else {
+                                                            ui.add_space(32.0);
+                                                        }
+                                                        ui.add_space(4.0);
+                                                    }
 
-                                                // Rich Media Content
-                                                if let Some(tex) = self.media_textures.get(&m.id) {
-                                                    let sz = tex.resolution_vec2();
-                                                    let max_dim = if is_sticker { 145.0 } else { 320.0 };
-                                                    let scale = (max_dim / sz.x)
-                                                        .min(260.0 / sz.y)
-                                                        .min(1.0);
-                                                    let img_resp = ui
-                                                        .add(
-                                                            egui::Image::new((
-                                                                tex.id(),
-                                                                sz * scale,
-                                                            ))
-                                                            .corner_radius(CornerRadius::same(12))
-                                                            .sense(Sense::click()),
-                                                        )
-                                                        .on_hover_text(if m.media_kind == MediaKind::Video {
-                                                            "Click to play video"
+                                                    // Compact intrinsic-width bubble (NEVER stretches to max_w!)
+                                                    let b_resp = egui::Frame::new()
+                                                        .fill(bubble_bg)
+                                                        .corner_radius(rounding)
+                                                        .inner_margin(if is_sticker {
+                                                            Margin::same(4)
                                                         } else {
-                                                            "Click to preview"
-                                                        });
-                                                    if img_resp.clicked() {
-                                                        if m.media_kind == MediaKind::Video {
-                                                            action_open_media = Some((m.id, false));
-                                                        } else {
-                                                            action_lightbox = Some(m.id);
-                                                        }
-                                                    }
-                                                    if m.media_kind == MediaKind::Video
-                                                        && let Some(ref lbl) = m.media_label
-                                                    {
-                                                        ui.label(
-                                                            RichText::new(format!("▶ {lbl}"))
-                                                                .size(12.0)
-                                                                .color(meta_fg),
-                                                        );
-                                                    }
-                                                } else if m.has_preview {
-                                                    // Loading placeholder while downloading photo/sticker
-                                                    egui::Frame::new()
-                                                        .fill(scheme.surface_container_high)
-                                                        .corner_radius(CornerRadius::same(12))
-                                                        .inner_margin(Margin::symmetric(14, 10))
-                                                        .show(ui, |ui| {
-                                                            ui.horizontal(|ui| {
-                                                                ui.spinner();
-                                                                ui.label(
-                                                                    RichText::new(
-                                                                        m.media_label
-                                                                            .as_deref()
-                                                                            .unwrap_or("Loading media..."),
-                                                                    )
-                                                                    .size(12.5)
-                                                                    .color(scheme.on_surface_variant),
-                                                                );
-                                                            });
-                                                        });
-                                                } else if m.media_kind == MediaKind::Voice {
-                                                    let lbl = m.media_label.as_deref().unwrap_or("Voice");
-                                                    let btn = egui::Frame::new()
-                                                        .fill(scheme.secondary_container)
-                                                        .corner_radius(CornerRadius::same(16))
-                                                        .inner_margin(Margin::symmetric(10, 6))
-                                                        .show(ui, |ui| {
-                                                            ui.horizontal(|ui| {
-                                                                let ir = ui.allocate_space(Vec2::splat(22.0)).1;
-                                                                ui.painter().circle_filled(
-                                                                    ir.center(),
-                                                                    11.0,
-                                                                    scheme.primary,
-                                                                );
-                                                                icons::draw_play(
-                                                                    ui.painter(),
-                                                                    ir,
-                                                                    scheme.on_primary,
-                                                                );
-                                                                ui.label(
-                                                                    RichText::new(lbl)
-                                                                        .size(13.0)
-                                                                        .color(scheme.on_secondary_container),
-                                                                );
-                                                            });
+                                                            Margin::symmetric(13, 8)
                                                         })
-                                                        .response
-                                                        .interact(Sense::click());
-                                                    if btn.clicked() {
-                                                        action_open_media = Some((m.id, true));
-                                                    }
-                                                } else if m.media_kind == MediaKind::WebPage {
-                                                    if let Some(ref url) = m.web_url {
-                                                        let title = m.web_title.as_deref().unwrap_or(url);
-                                                        let card = egui::Frame::new()
-                                                            .fill(scheme.surface_container_high)
-                                                            .corner_radius(CornerRadius::same(12))
-                                                            .inner_margin(Margin::symmetric(10, 6))
-                                                            .show(ui, |ui| {
-                                                                ui.label(
-                                                                    RichText::new(title)
-                                                                        .size(13.0)
-                                                                        .strong()
-                                                                        .color(scheme.primary),
-                                                                );
-                                                                ui.label(
-                                                                    RichText::new(truncate(url, 48))
-                                                                        .size(11.5)
-                                                                        .color(scheme.on_surface_variant),
-                                                                );
-                                                            })
-                                                            .response
-                                                            .interact(Sense::click());
-                                                        if card.clicked() {
-                                                            let _ = Command::new("xdg-open").arg(url).spawn();
-                                                        }
-                                                    }
-                                                } else if let Some(ref media) = m.media_label {
-                                                    if m.has_downloadable_media {
-                                                        let btn = egui::Frame::new()
-                                                            .fill(scheme.secondary_container)
-                                                            .corner_radius(CornerRadius::same(12))
-                                                            .inner_margin(Margin::symmetric(10, 6))
-                                                            .show(ui, |ui| {
-                                                                ui.horizontal(|ui| {
-                                                                    let ir = ui.allocate_space(Vec2::splat(16.0)).1;
-                                                                    icons::draw_clip(
-                                                                        ui.painter(),
-                                                                        ir,
-                                                                        scheme.on_secondary_container,
-                                                                    );
+                                                        .show(ui, |ui| {
+                                                            ui.set_max_width(max_w);
+                                                            ui.vertical(|ui| {
+                                                                // Sender name (first msg in incoming group)
+                                                                if !m.outgoing && !grouped_with_prev && !is_sticker {
                                                                     ui.label(
-                                                                        RichText::new(media)
-                                                                            .size(13.0)
-                                                                            .color(scheme.on_secondary_container),
+                                                                        RichText::new(&m.sender)
+                                                                            .size(12.5)
+                                                                            .strong()
+                                                                            .color(scheme.sender_color(
+                                                                                m.sender_color_seed,
+                                                                            )),
+                                                                    );
+                                                                }
+
+                                                                // Clean Reply quote with 3px vertical accent bar
+                                                                if let Some(rid) = m.reply_to_id {
+                                                                    let (q_sender, q_body) = msgs
+                                                                        .iter()
+                                                                        .find(|x| x.id == rid)
+                                                                        .map(|x| {
+                                                                            let body = if !x.text.is_empty() {
+                                                                                truncate(&x.text, 48)
+                                                                            } else {
+                                                                                x.media_label
+                                                                                    .clone()
+                                                                                    .unwrap_or_else(|| "Media".to_string())
+                                                                            };
+                                                                            (x.sender.clone(), body)
+                                                                        })
+                                                                        .unwrap_or_else(|| {
+                                                                            ("Reply".to_string(), format!("msg #{rid}"))
+                                                                        });
+                                                                    egui::Frame::new()
+                                                                        .fill(scheme.tertiary_container.gamma_multiply(0.75))
+                                                                        .corner_radius(CornerRadius::same(8))
+                                                                        .inner_margin(Margin::symmetric(8, 4))
+                                                                        .show(ui, |ui| {
+                                                                            ui.horizontal(|ui| {
+                                                                                let bar = ui.allocate_space(Vec2::new(3.0, 26.0)).1;
+                                                                                ui.painter().rect_filled(
+                                                                                    bar,
+                                                                                    CornerRadius::same(2),
+                                                                                    scheme.tertiary,
+                                                                                );
+                                                                                ui.vertical(|ui| {
+                                                                                    ui.label(
+                                                                                        RichText::new(q_sender)
+                                                                                            .size(11.5)
+                                                                                            .strong()
+                                                                                            .color(scheme.on_tertiary_container),
+                                                                                    );
+                                                                                    ui.label(
+                                                                                        RichText::new(q_body)
+                                                                                            .size(11.5)
+                                                                                            .color(
+                                                                                                scheme
+                                                                                                    .on_tertiary_container
+                                                                                                    .gamma_multiply(0.85),
+                                                                                            ),
+                                                                                    );
+                                                                                });
+                                                                            });
+                                                                        });
+                                                                    ui.add_space(4.0);
+                                                                }
+
+                                                                // Rich Media Content
+                                                                if let Some(tex) = self.media_textures.get(&m.id) {
+                                                                    let sz = tex.resolution_vec2();
+                                                                    let max_dim = if is_sticker { 145.0 } else { 320.0 };
+                                                                    let scale = (max_dim / sz.x)
+                                                                        .min(260.0 / sz.y)
+                                                                        .min(1.0);
+                                                                    let img_resp = ui
+                                                                        .add(
+                                                                            egui::Image::new((
+                                                                                tex.id(),
+                                                                                sz * scale,
+                                                                            ))
+                                                                            .corner_radius(CornerRadius::same(12))
+                                                                            .sense(Sense::click()),
+                                                                        )
+                                                                        .on_hover_text(if m.media_kind == MediaKind::Video {
+                                                                            "Click to play video"
+                                                                        } else {
+                                                                            "Click to preview"
+                                                                        });
+                                                                    if img_resp.clicked() {
+                                                                        if m.media_kind == MediaKind::Video {
+                                                                            action_open_media = Some((m.id, false));
+                                                                        } else {
+                                                                            action_lightbox = Some(m.id);
+                                                                        }
+                                                                    }
+                                                                    if m.media_kind == MediaKind::Video
+                                                                        && let Some(ref lbl) = m.media_label
+                                                                    {
+                                                                        ui.label(
+                                                                            RichText::new(format!("▶ {lbl}"))
+                                                                                .size(12.0)
+                                                                                .color(meta_fg),
+                                                                        );
+                                                                    }
+                                                                } else if m.has_preview {
+                                                                    egui::Frame::new()
+                                                                        .fill(scheme.surface_container_high)
+                                                                        .corner_radius(CornerRadius::same(12))
+                                                                        .inner_margin(Margin::symmetric(12, 8))
+                                                                        .show(ui, |ui| {
+                                                                            ui.horizontal(|ui| {
+                                                                                ui.spinner();
+                                                                                ui.label(
+                                                                                    RichText::new(
+                                                                                        m.media_label
+                                                                                            .as_deref()
+                                                                                            .unwrap_or("Loading media..."),
+                                                                                    )
+                                                                                    .size(12.5)
+                                                                                    .color(scheme.on_surface_variant),
+                                                                                );
+                                                                            });
+                                                                        });
+                                                                } else if m.media_kind == MediaKind::Voice {
+                                                                    let lbl = m.media_label.as_deref().unwrap_or("Voice");
+                                                                    let btn = egui::Frame::new()
+                                                                        .fill(scheme.secondary_container)
+                                                                        .corner_radius(CornerRadius::same(16))
+                                                                        .inner_margin(Margin::symmetric(10, 6))
+                                                                        .show(ui, |ui| {
+                                                                            ui.horizontal(|ui| {
+                                                                                let ir = ui.allocate_space(Vec2::splat(22.0)).1;
+                                                                                ui.painter().circle_filled(
+                                                                                    ir.center(),
+                                                                                    11.0,
+                                                                                    scheme.primary,
+                                                                                );
+                                                                                icons::draw_play(
+                                                                                    ui.painter(),
+                                                                                    ir,
+                                                                                    scheme.on_primary,
+                                                                                );
+                                                                                ui.label(
+                                                                                    RichText::new(lbl)
+                                                                                        .size(13.0)
+                                                                                        .color(scheme.on_secondary_container),
+                                                                                );
+                                                                            });
+                                                                        })
+                                                                        .response
+                                                                        .interact(Sense::click());
+                                                                    if btn.clicked() {
+                                                                        action_open_media = Some((m.id, true));
+                                                                    }
+                                                                } else if m.media_kind == MediaKind::WebPage {
+                                                                    if let Some(ref url) = m.web_url {
+                                                                        let title = m.web_title.as_deref().unwrap_or(url);
+                                                                        let card = egui::Frame::new()
+                                                                            .fill(scheme.surface_container_high)
+                                                                            .corner_radius(CornerRadius::same(12))
+                                                                            .inner_margin(Margin::symmetric(10, 6))
+                                                                            .show(ui, |ui| {
+                                                                                ui.label(
+                                                                                    RichText::new(title)
+                                                                                        .size(13.0)
+                                                                                        .strong()
+                                                                                        .color(scheme.primary),
+                                                                                );
+                                                                                ui.label(
+                                                                                    RichText::new(truncate(url, 48))
+                                                                                        .size(11.5)
+                                                                                        .color(scheme.on_surface_variant),
+                                                                                );
+                                                                            })
+                                                                            .response
+                                                                            .interact(Sense::click());
+                                                                        if card.clicked() {
+                                                                            let _ = Command::new("xdg-open").arg(url).spawn();
+                                                                        }
+                                                                    }
+                                                                } else if let Some(ref media) = m.media_label {
+                                                                    if m.has_downloadable_media {
+                                                                        let btn = egui::Frame::new()
+                                                                            .fill(scheme.secondary_container)
+                                                                            .corner_radius(CornerRadius::same(12))
+                                                                            .inner_margin(Margin::symmetric(10, 6))
+                                                                            .show(ui, |ui| {
+                                                                                ui.horizontal(|ui| {
+                                                                                    let ir = ui.allocate_space(Vec2::splat(16.0)).1;
+                                                                                    icons::draw_clip(
+                                                                                        ui.painter(),
+                                                                                        ir,
+                                                                                        scheme.on_secondary_container,
+                                                                                    );
+                                                                                    ui.label(
+                                                                                        RichText::new(media)
+                                                                                            .size(13.0)
+                                                                                            .color(scheme.on_secondary_container),
+                                                                                    );
+                                                                                });
+                                                                            })
+                                                                            .response
+                                                                            .interact(Sense::click());
+                                                                        if btn.clicked() {
+                                                                            action_open_media = Some((m.id, false));
+                                                                        }
+                                                                    } else {
+                                                                        ui.label(
+                                                                            RichText::new(media)
+                                                                                .size(13.0)
+                                                                                .italics()
+                                                                                .color(meta_fg),
+                                                                        );
+                                                                    }
+                                                                }
+
+                                                                if !m.text.is_empty() {
+                                                                    ui.label(
+                                                                        RichText::new(&m.text)
+                                                                            .size(14.5)
+                                                                            .color(text_fg),
+                                                                    );
+                                                                }
+
+                                                                // Compact inline reactions + timestamp (NO right_to_left stretching!)
+                                                                ui.horizontal(|ui| {
+                                                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                                                    for r in &m.reactions {
+                                                                        let bg = if r.chosen {
+                                                                            scheme.primary
+                                                                        } else {
+                                                                            scheme.surface_container_high
+                                                                        };
+                                                                        let fg = if r.chosen {
+                                                                            scheme.on_primary
+                                                                        } else {
+                                                                            scheme.on_surface
+                                                                        };
+                                                                        let sym = icons::safe_reaction_label(&r.emoji);
+                                                                        if ui
+                                                                            .add(
+                                                                                egui::Button::new(
+                                                                                    RichText::new(format!(
+                                                                                        "{sym} {}",
+                                                                                        r.count
+                                                                                    ))
+                                                                                    .size(11.0)
+                                                                                    .color(fg),
+                                                                                )
+                                                                                .fill(bg)
+                                                                                .corner_radius(CornerRadius::same(10)),
+                                                                            )
+                                                                            .clicked()
+                                                                        {
+                                                                            action_react = Some((
+                                                                                m.id,
+                                                                                r.emoji.clone(),
+                                                                                r.chosen,
+                                                                            ));
+                                                                        }
+                                                                    }
+                                                                    let ts = if m.edited {
+                                                                        format!("edited · {}", m.time_str)
+                                                                    } else {
+                                                                        m.time_str.clone()
+                                                                    };
+                                                                    ui.label(
+                                                                        RichText::new(ts)
+                                                                            .size(10.5)
+                                                                            .color(meta_fg),
                                                                     );
                                                                 });
-                                                            })
-                                                            .response
-                                                            .interact(Sense::click());
-                                                        if btn.clicked() {
-                                                            action_open_media = Some((m.id, false));
-                                                        }
-                                                    } else {
-                                                        ui.label(
-                                                            RichText::new(media)
-                                                                .size(13.0)
-                                                                .italics()
-                                                                .color(meta_fg),
-                                                        );
-                                                    }
-                                                }
+                                                            });
+                                                        })
+                                                        .response;
 
-                                                if !m.text.is_empty() {
-                                                    ui.label(
-                                                        RichText::new(&m.text)
-                                                            .size(14.5)
-                                                            .color(text_fg),
-                                                    );
-                                                }
-
-                                                // Reactions + timestamp footer
-                                                ui.horizontal(|ui| {
-                                                    for r in &m.reactions {
-                                                        let bg = if r.chosen {
-                                                            scheme.primary
-                                                        } else {
-                                                            scheme.surface_container_high
-                                                        };
-                                                        let fg = if r.chosen {
-                                                            scheme.on_primary
-                                                        } else {
-                                                            scheme.on_surface
-                                                        };
-                                                        if ui
-                                                            .add(
-                                                                egui::Button::new(
-                                                                    RichText::new(format!(
-                                                                        "{} {}",
-                                                                        r.emoji, r.count
-                                                                    ))
-                                                                    .size(11.5)
-                                                                    .color(fg),
-                                                                )
-                                                                .fill(bg)
-                                                                .corner_radius(CornerRadius::same(10)),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            action_react = Some((
-                                                                m.id,
-                                                                r.emoji.clone(),
-                                                                r.chosen,
-                                                            ));
-                                                        }
-                                                    }
-                                                    ui.with_layout(
-                                                        egui::Layout::right_to_left(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            let ts = if m.edited {
-                                                                format!("edited · {}", m.time_str)
+                                                    b_resp.context_menu(|ui| {
+                                                        if ui.button("Reply").clicked() {
+                                                            let preview = if m.text.is_empty() {
+                                                                m.media_label.clone().unwrap_or_else(|| "media".to_string())
                                                             } else {
-                                                                m.time_str.clone()
+                                                                truncate(&m.text, 40)
                                                             };
-                                                            ui.label(
-                                                                RichText::new(ts)
-                                                                    .size(10.5)
-                                                                    .color(meta_fg),
-                                                            );
-                                                        },
-                                                    );
-                                                });
-                                            })
-                                            .response;
+                                                            action_reply = Some((m.id, format!("{}: {preview}", m.sender)));
+                                                            ui.close();
+                                                        }
+                                                        if m.outgoing && ui.button("Edit").clicked() {
+                                                            action_edit = Some((m.id, m.text.clone()));
+                                                            ui.close();
+                                                        }
+                                                        if ui.button("Forward").clicked() {
+                                                            action_forward = Some(m.id);
+                                                            ui.close();
+                                                        }
+                                                        if ui.button("Pin").clicked() {
+                                                            action_pin = Some(m.id);
+                                                            ui.close();
+                                                        }
+                                                        if ui.button("Copy text").clicked() {
+                                                            ctx.copy_text(m.text.clone());
+                                                            ui.close();
+                                                        }
+                                                        if m.has_downloadable_media && ui.button("Open media").clicked() {
+                                                            action_open_media = Some((m.id, m.media_kind == MediaKind::Voice));
+                                                            ui.close();
+                                                        }
+                                                        if ui.button(RichText::new("Delete").color(scheme.error)).clicked() {
+                                                            action_delete = Some(m.id);
+                                                            ui.close();
+                                                        }
+                                                    });
 
-                                        // Visible quick interaction strip when hovering message area
-                                        let hover_zone = row_resp.rect.expand2(Vec2::new(12.0, 26.0));
-                                        if ui.rect_contains_pointer(hover_zone) {
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 4.0;
-                                                let pill_btn = |ui: &mut egui::Ui, label: &str| {
-                                                    ui.add(
-                                                        egui::Button::new(
-                                                            RichText::new(label)
-                                                                .size(11.0)
-                                                                .color(scheme.on_surface_variant),
-                                                        )
-                                                        .fill(scheme.surface_container_high)
-                                                        .corner_radius(CornerRadius::same(10)),
-                                                    )
-                                                };
-                                                if pill_btn(ui, "Reply").clicked() {
-                                                    let preview = if m.text.is_empty() {
-                                                        m.media_label.clone().unwrap_or_else(|| "media".to_string())
-                                                    } else {
-                                                        truncate(&m.text, 40)
-                                                    };
-                                                    action_reply = Some((m.id, format!("{}: {preview}", m.sender)));
-                                                }
-                                                for em in ["👍", "❤️", "🔥"] {
-                                                    if pill_btn(ui, em).clicked() {
-                                                        let already = m.reactions.iter().any(|r| r.emoji == em && r.chosen);
-                                                        action_react = Some((m.id, em.to_string(), already));
-                                                    }
-                                                }
-                                                if pill_btn(ui, "Fwd").clicked() {
-                                                    action_forward = Some(m.id);
-                                                }
-                                                if m.outgoing && pill_btn(ui, "Edit").clicked() {
-                                                    action_edit = Some((m.id, m.text.clone()));
-                                                }
-                                                if pill_btn(ui, "Pin").clicked() {
-                                                    action_pin = Some(m.id);
-                                                }
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            RichText::new("Del")
-                                                                .size(11.0)
-                                                                .color(scheme.error),
-                                                        )
-                                                        .fill(scheme.surface_container_high)
-                                                        .corner_radius(CornerRadius::same(10)),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    action_delete = Some(m.id);
-                                                }
+                                                    b_resp.rect
+                                                })
+                                                .inner;
+                                            row_resp
+                                        })
+                                        .inner;
+
+                                    // Request media & sender avatars ONLY for visible rows
+                                    if ui.is_rect_visible(bubble_rect) {
+                                        if m.has_preview
+                                            && !self.media_textures.contains_key(&m.id)
+                                            && self.requested_media.insert(m.id)
+                                        {
+                                            let _ = self.cmd_tx.send(TgCmd::LoadMediaPreview {
+                                                peer_ref: dialog.peer_ref,
+                                                peer_id: dialog.peer_id,
+                                                msg_id: m.id,
+                                                kind: m.media_kind,
                                             });
                                         }
+                                        if !m.outgoing
+                                            && let Some(spid) = m.sender_peer_id
+                                            && !self.avatar_textures.contains_key(&spid)
+                                            && !self.requested_avatars.contains(&spid)
+                                        {
+                                            sender_avatars_to_fetch.push(spid);
+                                        }
+                                    }
 
-                                        row_resp.context_menu(|ui| {
-                                            if ui.button("Reply").clicked() {
-                                                let preview = if m.text.is_empty() {
-                                                    m.media_label.clone().unwrap_or_else(|| "media".to_string())
-                                                } else {
-                                                    truncate(&m.text, 40)
-                                                };
-                                                action_reply = Some((m.id, format!("{}: {preview}", m.sender)));
-                                                ui.close();
-                                            }
-                                            if m.outgoing && ui.button("Edit").clicked() {
-                                                action_edit = Some((m.id, m.text.clone()));
-                                                ui.close();
-                                            }
-                                            if ui.button("Forward").clicked() {
-                                                action_forward = Some(m.id);
-                                                ui.close();
-                                            }
-                                            if ui.button("Pin").clicked() {
-                                                action_pin = Some(m.id);
-                                                ui.close();
-                                            }
-                                            if ui.button("Copy text").clicked() {
-                                                ctx.copy_text(m.text.clone());
-                                                ui.close();
-                                            }
-                                            if m.has_downloadable_media && ui.button("Open media").clicked() {
-                                                action_open_media = Some((m.id, m.media_kind == MediaKind::Voice));
-                                                ui.close();
-                                            }
-                                            if ui.button(RichText::new("Delete").color(scheme.error)).clicked() {
-                                                action_delete = Some(m.id);
-                                                ui.close();
-                                            }
-                                        });
-                                    });
+                                    // Track AT MOST ONE hovered message (exact bubble rect + small bridge to floating bar)
+                                    let hover_rect = bubble_rect.expand2(Vec2::new(6.0, 2.0));
+                                    if ui.rect_contains_pointer(hover_rect) {
+                                        hovered_target = Some((bubble_rect, m.clone()));
+                                    } else if self.hovered_msg_id == Some(m.id) {
+                                        // Keep alive while pointer is over the floating pill above the bubble
+                                        let bar_zone = egui::Rect::from_min_max(
+                                            egui::Pos2::new(bubble_rect.left() - 4.0, bubble_rect.top() - 34.0),
+                                            egui::Pos2::new(bubble_rect.right() + 180.0, bubble_rect.top() + 4.0),
+                                        );
+                                        if ui.rect_contains_pointer(bar_zone) {
+                                            hovered_target = Some((bubble_rect, m.clone()));
+                                        }
+                                    }
 
                                     ui.add_space(if grouped_with_next { 3.0 } else { 10.0 });
                                 }
+
+                                if self.scroll_to_bottom {
+                                    ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                                    self.scroll_to_bottom = false;
+                                }
                             });
+
+                        scroll_area_rect = scroll_out.inner_rect;
+                        let max_scroll =
+                            (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
+                        self.scrolled_up =
+                            max_scroll > 40.0 && (max_scroll - scroll_out.state.offset().y) > 80.0;
+
+                        // Auto-load older messages when scrolled near top
+                        if scroll_out.state.offset().y < 36.0
+                            && max_scroll > 20.0
+                            && self.chat_search_results.is_none()
+                            && !self.loading_older.contains(&active_peer)
+                            && !self.reached_top.contains(&active_peer)
+                            && !msgs.is_empty()
+                        {
+                            trigger_load_older = true;
+                        }
                     });
+
+                for pid in sender_avatars_to_fetch {
+                    self.request_avatar_if_needed(None, pid);
+                }
+
+                if trigger_load_older
+                    && let Some(first) = msgs.first()
+                {
+                    self.loading_older.insert(active_peer);
+                    let _ = self.cmd_tx.send(TgCmd::LoadOlder {
+                        peer_ref: dialog.peer_ref,
+                        peer_id: dialog.peer_id,
+                        offset_id: first.id,
+                    });
+                }
+
+                // Floating non-shifting hover action bar for AT MOST ONE message (0px layout jump, vector icons!)
+                if let Some((rect, m)) = hovered_target {
+                    self.hovered_msg_id = Some(m.id);
+                    let bar_pos = egui::Pos2::new(
+                        if m.outgoing {
+                            (rect.right() - 250.0).max(scroll_area_rect.left())
+                        } else {
+                            rect.left()
+                        },
+                        (rect.top() - 30.0).max(scroll_area_rect.top() + 2.0),
+                    );
+                    egui::Area::new(egui::Id::unique("msg_hover_overlay"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(bar_pos)
+                        .show(&ctx, |ui| {
+                            egui::Frame::new()
+                                .fill(scheme.surface_container_high)
+                                .corner_radius(CornerRadius::same(14))
+                                .shadow(floating_shadow(scheme.dark))
+                                .inner_margin(Margin::symmetric(6, 3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        let pill = |ui: &mut egui::Ui, lbl: &str| {
+                                            ui.add(
+                                                egui::Button::new(
+                                                    RichText::new(lbl)
+                                                        .size(11.0)
+                                                        .color(scheme.on_surface),
+                                                )
+                                                .fill(Color32::TRANSPARENT)
+                                                .corner_radius(CornerRadius::same(8)),
+                                            )
+                                        };
+                                        if pill(ui, "Reply").clicked() {
+                                            let preview = if m.text.is_empty() {
+                                                m.media_label.clone().unwrap_or_else(|| "media".to_string())
+                                            } else {
+                                                truncate(&m.text, 40)
+                                            };
+                                            action_reply = Some((m.id, format!("{}: {preview}", m.sender)));
+                                        }
+                                        if icons::icon_button(
+                                            ui,
+                                            22.0,
+                                            11,
+                                            "Like",
+                                            Color32::TRANSPARENT,
+                                            scheme.surface_container_highest,
+                                            scheme.primary,
+                                            icons::draw_thumb_up,
+                                        )
+                                        .clicked()
+                                        {
+                                            let already = m.reactions.iter().any(|r| r.emoji == "👍" && r.chosen);
+                                            action_react = Some((m.id, "👍".to_string(), already));
+                                        }
+                                        if icons::icon_button(
+                                            ui,
+                                            22.0,
+                                            11,
+                                            "Love",
+                                            Color32::TRANSPARENT,
+                                            scheme.surface_container_highest,
+                                            scheme.error,
+                                            icons::draw_heart,
+                                        )
+                                        .clicked()
+                                        {
+                                            let already = m.reactions.iter().any(|r| r.emoji == "❤️" && r.chosen);
+                                            action_react = Some((m.id, "❤️".to_string(), already));
+                                        }
+                                        if icons::icon_button(
+                                            ui,
+                                            22.0,
+                                            11,
+                                            "Fire",
+                                            Color32::TRANSPARENT,
+                                            scheme.surface_container_highest,
+                                            scheme.tertiary,
+                                            icons::draw_star,
+                                        )
+                                        .clicked()
+                                        {
+                                            let already = m.reactions.iter().any(|r| r.emoji == "🔥" && r.chosen);
+                                            action_react = Some((m.id, "🔥".to_string(), already));
+                                        }
+                                        if pill(ui, "Fwd").clicked() {
+                                            action_forward = Some(m.id);
+                                        }
+                                        if m.outgoing && pill(ui, "Edit").clicked() {
+                                            action_edit = Some((m.id, m.text.clone()));
+                                        }
+                                        if pill(ui, "Pin").clicked() {
+                                            action_pin = Some(m.id);
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Del")
+                                                        .size(11.0)
+                                                        .color(scheme.error),
+                                                )
+                                                .fill(Color32::TRANSPARENT)
+                                                .corner_radius(CornerRadius::same(8)),
+                                            )
+                                            .clicked()
+                                        {
+                                            action_delete = Some(m.id);
+                                        }
+                                    });
+                                });
+                        });
+                } else {
+                    self.hovered_msg_id = None;
+                }
+
+                // Floating Scroll-to-Bottom FAB when scrolled up
+                if self.scrolled_up && scroll_area_rect.width() > 100.0 {
+                    let fab_pos = egui::Pos2::new(
+                        scroll_area_rect.right() - 48.0,
+                        scroll_area_rect.bottom() - 48.0,
+                    );
+                    egui::Area::new(egui::Id::unique("scroll_bottom_fab"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(fab_pos)
+                        .show(&ctx, |ui| {
+                            if icons::icon_button(
+                                ui,
+                                38.0,
+                                19,
+                                "Scroll to bottom",
+                                scheme.secondary_container,
+                                scheme.primary_container,
+                                scheme.on_secondary_container,
+                                icons::draw_arrow_down,
+                            )
+                            .clicked()
+                            {
+                                self.scrolled_up = false;
+                                self.scroll_to_bottom = true;
+                            }
+                        });
+                }
 
                 if let Some((msg_id, preview)) = action_reply {
                     self.compose_mode = ComposeMode::Reply { msg_id, preview };
@@ -2092,6 +2367,7 @@ impl eframe::App for TgGuiApp {
                 if let Some((msg_id, play_audio)) = action_open_media {
                     let _ = self.cmd_tx.send(TgCmd::DownloadAndOpenMedia {
                         peer_ref: dialog.peer_ref,
+                        peer_id: dialog.peer_id,
                         msg_id,
                         play_audio,
                     });

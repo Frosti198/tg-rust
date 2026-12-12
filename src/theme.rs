@@ -426,6 +426,16 @@ pub fn load_system_fonts(ctx: &egui::Context) {
             .or_default()
             .insert(0, "noto_regular".to_owned());
     }
+    if let Ok(bytes) = std::fs::read("/usr/share/fonts/noto/NotoSansSymbols-Bold.ttf") {
+        fonts
+            .font_data
+            .insert("noto_symbols".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .push("noto_symbols".to_owned());
+    }
     if let Ok(bytes) = std::fs::read("/usr/share/fonts/noto/NotoSans-Bold.ttf") {
         fonts
             .font_data

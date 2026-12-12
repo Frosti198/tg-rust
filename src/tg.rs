@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use chrono::{DateTime, Local};
@@ -12,14 +13,15 @@ use grammers_client::update::Update;
 use grammers_client::{Client, SignInError, tl};
 use grammers_mtsender::{SenderPool, UpdatesConfiguration};
 use grammers_session::types::{PeerId, PeerKind, PeerRef};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 
 use crate::config::Config;
 use crate::icons::circular_avatar_rgba;
 use crate::session::JsonFileSession;
 
 pub const MAX_DIALOGS: usize = 80;
-pub const PAGE_SIZE: usize = 50;
+pub const INITIAL_PAGE_SIZE: usize = 30;
+pub const OLDER_PAGE_SIZE: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatKind {
@@ -79,6 +81,7 @@ pub struct ChatMessage {
     pub id: i32,
     pub peer_id: PeerId,
     pub sender: String,
+    pub sender_peer_id: Option<PeerId>,
     pub sender_color_seed: u64,
     pub outgoing: bool,
     pub text: String,
@@ -110,7 +113,7 @@ pub enum TgCmd {
         peer_id: PeerId,
     },
     LoadAvatar {
-        peer_ref: PeerRef,
+        peer_ref: Option<PeerRef>,
         peer_id: PeerId,
     },
     LoadOlder {
@@ -164,11 +167,13 @@ pub enum TgCmd {
     },
     LoadMediaPreview {
         peer_ref: PeerRef,
+        peer_id: PeerId,
         msg_id: i32,
         kind: MediaKind,
     },
     DownloadAndOpenMedia {
         peer_ref: PeerRef,
+        peer_id: PeerId,
         msg_id: i32,
         play_audio: bool,
     },
@@ -194,6 +199,7 @@ pub enum TgEvent {
         peer_id: PeerId,
         messages: Vec<ChatMessage>,
         prepend: bool,
+        reached_top: bool,
     },
     SearchResults {
         peer_id: PeerId,
@@ -437,6 +443,7 @@ fn convert_message(msg: &Message, my_name: &str) -> ChatMessage {
         id: msg.id(),
         peer_id: msg.peer_id(),
         sender,
+        sender_peer_id: msg.sender_id(),
         sender_color_seed: seed,
         outgoing,
         text: msg.text().to_string(),
@@ -594,7 +601,11 @@ pub async fn run_tg_worker(
     let avatars_dir = cfg.media_cache_dir.join("avatars");
     let _ = std::fs::create_dir_all(&avatars_dir);
     let _ = std::fs::create_dir_all(&cfg.media_cache_dir);
-    let dl_sem = Arc::new(Semaphore::new(4));
+    let media_sem = Arc::new(Semaphore::new(3));
+    let avatar_sem = Arc::new(Semaphore::new(2));
+    let media_cache: Arc<AsyncMutex<HashMap<(PeerId, i32), Media>>> =
+        Arc::new(AsyncMutex::new(HashMap::new()));
+    let open_gen = Arc::new(AtomicU64::new(0));
 
     let mut peer_names: HashMap<PeerId, String> = HashMap::new();
     load_dialogs(&client, &evt_tx, &ctx, &mut peer_names).await;
@@ -611,8 +622,20 @@ pub async fn run_tg_worker(
                         let _ = session.save();
                     }
                     TgCmd::OpenChat { peer_ref, peer_id } => {
-                        load_history(&client, peer_ref, peer_id, None, &me_name, &evt_tx, &ctx).await;
-                        let _ = client.mark_as_read(peer_ref).await;
+                        let my_gen = open_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                        let c = client.clone();
+                        let mn = me_name.clone();
+                        let tx = evt_tx.clone();
+                        let cx = ctx.clone();
+                        let mc = Arc::clone(&media_cache);
+                        let og = Arc::clone(&open_gen);
+                        tokio::spawn(async move {
+                            load_history(&c, peer_ref, peer_id, None, &mn, &tx, &cx, &mc, Some((og, my_gen))).await;
+                        });
+                        let c_read = client.clone();
+                        tokio::spawn(async move {
+                            let _ = c_read.mark_as_read(peer_ref).await;
+                        });
                     }
                     TgCmd::LoadPeerInfo { peer_ref, peer_id } => {
                         let c = client.clone();
@@ -624,17 +647,34 @@ pub async fn run_tg_worker(
                     }
                     TgCmd::LoadAvatar { peer_ref, peer_id } => {
                         let c = client.clone();
+                        let sess = Arc::clone(&session);
                         let tx = evt_tx.clone();
                         let cx = ctx.clone();
                         let dir = avatars_dir.clone();
-                        let sem = Arc::clone(&dl_sem);
+                        let sem = Arc::clone(&avatar_sem);
                         tokio::spawn(async move {
                             let _permit = sem.acquire_owned().await;
-                            load_avatar(&c, &dir, peer_ref, peer_id, &tx, &cx).await;
+                            let resolved = match peer_ref {
+                                Some(pr) => Some(pr),
+                                None => grammers_session::Session::peer_ref(&*sess, peer_id)
+                                    .await
+                                    .ok()
+                                    .flatten(),
+                            };
+                            if let Some(pr) = resolved {
+                                load_avatar(&c, &dir, pr, peer_id, &tx, &cx).await;
+                            }
                         });
                     }
                     TgCmd::LoadOlder { peer_ref, peer_id, offset_id } => {
-                        load_history(&client, peer_ref, peer_id, Some(offset_id), &me_name, &evt_tx, &ctx).await;
+                        let c = client.clone();
+                        let mn = me_name.clone();
+                        let tx = evt_tx.clone();
+                        let cx = ctx.clone();
+                        let mc = Arc::clone(&media_cache);
+                        tokio::spawn(async move {
+                            load_history(&c, peer_ref, peer_id, Some(offset_id), &mn, &tx, &cx, &mc, None).await;
+                        });
                     }
                     TgCmd::SearchInChat { peer_ref, peer_id, query } => {
                         let c = client.clone();
@@ -697,6 +737,7 @@ pub async fn run_tg_worker(
                                     id: msg_id,
                                     peer_id,
                                     sender: me_name.clone(),
+                                    sender_peer_id: None,
                                     sender_color_seed: 0,
                                     outgoing: true,
                                     text,
@@ -758,24 +799,26 @@ pub async fn run_tg_worker(
                             Err(e) => emit(&evt_tx, &ctx, TgEvent::Error(format!("Pin failed: {e}"))),
                         }
                     }
-                    TgCmd::LoadMediaPreview { peer_ref, msg_id, kind } => {
+                    TgCmd::LoadMediaPreview { peer_ref, peer_id, msg_id, kind } => {
                         let c = client.clone();
                         let tx = evt_tx.clone();
                         let cx = ctx.clone();
                         let dir = cfg.media_cache_dir.clone();
-                        let sem = Arc::clone(&dl_sem);
+                        let sem = Arc::clone(&media_sem);
+                        let mc = Arc::clone(&media_cache);
                         tokio::spawn(async move {
                             let _permit = sem.acquire_owned().await;
-                            load_media_preview(&c, &dir, peer_ref, msg_id, kind, &tx, &cx).await;
+                            load_media_preview(&c, &dir, peer_ref, peer_id, msg_id, kind, &mc, &tx, &cx).await;
                         });
                     }
-                    TgCmd::DownloadAndOpenMedia { peer_ref, msg_id, play_audio } => {
+                    TgCmd::DownloadAndOpenMedia { peer_ref, peer_id, msg_id, play_audio } => {
                         let c = client.clone();
                         let tx = evt_tx.clone();
                         let cx = ctx.clone();
                         let dir = cfg.media_cache_dir.clone();
+                        let mc = Arc::clone(&media_cache);
                         tokio::spawn(async move {
-                            download_and_open(&c, &dir, peer_ref, msg_id, play_audio, &tx, &cx).await;
+                            download_and_open(&c, &dir, peer_ref, peer_id, msg_id, play_audio, &mc, &tx, &cx).await;
                         });
                     }
                     _ => {}
@@ -784,6 +827,13 @@ pub async fn run_tg_worker(
             upd = update_stream.next() => {
                 match upd {
                     Ok(Update::NewMessage(msg)) => {
+                        if let Some(m) = msg.media() {
+                            let mut guard = media_cache.lock().await;
+                            if guard.len() > 400 {
+                                guard.clear();
+                            }
+                            guard.insert((msg.peer_id(), msg.id()), m);
+                        }
                         let cm = convert_message(&msg, &me_name);
                         if !cm.outgoing && matches!(cm.peer_id.kind(), PeerKind::User) {
                             let title = peer_names
@@ -1010,16 +1060,32 @@ async fn load_history(
     me_name: &str,
     evt_tx: &mpsc::UnboundedSender<TgEvent>,
     ctx: &egui::Context,
+    media_cache: &Arc<AsyncMutex<HashMap<(PeerId, i32), Media>>>,
+    gen_check: Option<(Arc<AtomicU64>, u64)>,
 ) {
-    let mut iter = client.iter_messages(peer_ref).limit(PAGE_SIZE);
+    let page_sz = if offset_id.is_some() {
+        OLDER_PAGE_SIZE
+    } else {
+        INITIAL_PAGE_SIZE
+    };
+    let mut iter = client.iter_messages(peer_ref).limit(page_sz);
     if let Some(oid) = offset_id {
         iter = iter.offset_id(oid);
     }
 
-    let mut msgs = Vec::with_capacity(PAGE_SIZE);
+    let mut msgs = Vec::with_capacity(page_sz);
+    let mut fetched_media: Vec<(i32, Media)> = Vec::new();
     loop {
+        if let Some((ref og, my_gen)) = gen_check
+            && og.load(Ordering::SeqCst) != my_gen
+        {
+            return;
+        }
         match iter.next().await {
             Ok(Some(m)) => {
+                if let Some(media) = m.media() {
+                    fetched_media.push((m.id(), media));
+                }
                 let mut cm = convert_message(&m, me_name);
                 cm.peer_id = peer_id;
                 msgs.push(cm);
@@ -1031,6 +1097,18 @@ async fn load_history(
             }
         }
     }
+
+    if !fetched_media.is_empty() {
+        let mut guard = media_cache.lock().await;
+        if guard.len() > 600 {
+            guard.clear();
+        }
+        for (mid, media) in fetched_media {
+            guard.insert((peer_id, mid), media);
+        }
+    }
+
+    let reached_top = msgs.len() < page_sz;
     msgs.reverse();
     emit(
         evt_tx,
@@ -1039,6 +1117,7 @@ async fn load_history(
             peer_id,
             messages: msgs,
             prepend: offset_id.is_some(),
+            reached_top,
         },
     );
 }
@@ -1076,8 +1155,10 @@ async fn load_media_preview(
     client: &Client,
     cache_dir: &PathBuf,
     peer_ref: PeerRef,
+    peer_id: PeerId,
     msg_id: i32,
     kind: MediaKind,
+    media_cache: &Arc<AsyncMutex<HashMap<(PeerId, i32), Media>>>,
     evt_tx: &mpsc::UnboundedSender<TgEvent>,
     ctx: &egui::Context,
 ) {
@@ -1085,9 +1166,16 @@ async fn load_media_preview(
     let dest = cache_dir.join(format!("prev_{msg_id}.{ext}"));
 
     if !dest.exists() {
-        let Ok(msgs) = client.get_messages_by_id(peer_ref, &[msg_id]).await else { return; };
-        let Some(Some(msg)) = msgs.into_iter().next() else { return; };
-        let Some(media) = msg.media() else { return; };
+        let cached_media = { media_cache.lock().await.get(&(peer_id, msg_id)).cloned() };
+        let media = match cached_media {
+            Some(m) => m,
+            None => {
+                let Ok(msgs) = client.get_messages_by_id(peer_ref, &[msg_id]).await else { return; };
+                let Some(Some(msg)) = msgs.into_iter().next() else { return; };
+                let Some(m) = msg.media() else { return; };
+                m
+            }
+        };
 
         let ok = match &media {
             Media::Photo(_) => client.download_media(&media, &dest).await.is_ok(),
@@ -1136,21 +1224,30 @@ async fn download_and_open(
     client: &Client,
     cache_dir: &PathBuf,
     peer_ref: PeerRef,
+    peer_id: PeerId,
     msg_id: i32,
     play_audio: bool,
+    media_cache: &Arc<AsyncMutex<HashMap<(PeerId, i32), Media>>>,
     evt_tx: &mpsc::UnboundedSender<TgEvent>,
     ctx: &egui::Context,
 ) {
     emit(evt_tx, ctx, TgEvent::Status("Downloading media...".to_string()));
-    let msgs = match client.get_messages_by_id(peer_ref, &[msg_id]).await {
-        Ok(m) => m,
-        Err(e) => {
-            emit(evt_tx, ctx, TgEvent::Error(format!("Media fetch failed: {e}")));
-            return;
+    let cached_media = { media_cache.lock().await.get(&(peer_id, msg_id)).cloned() };
+    let media = match cached_media {
+        Some(m) => m,
+        None => {
+            let msgs = match client.get_messages_by_id(peer_ref, &[msg_id]).await {
+                Ok(m) => m,
+                Err(e) => {
+                    emit(evt_tx, ctx, TgEvent::Error(format!("Media fetch failed: {e}")));
+                    return;
+                }
+            };
+            let Some(Some(msg)) = msgs.into_iter().next() else { return; };
+            let Some(m) = msg.media() else { return; };
+            m
         }
     };
-    let Some(Some(msg)) = msgs.into_iter().next() else { return; };
-    let Some(media) = msg.media() else { return; };
     let (_, _, _, downloadable, _, _, ext) = describe_media(&media);
     if !downloadable {
         return;
